@@ -241,6 +241,35 @@ class GachaPacksApiTests(unittest.TestCase):
         self.assertEqual(row[0], 1)
         self.assertEqual(row[1], first["bank"]["next_pack_at"])
 
+    def test_favorites_are_account_scoped_and_reflected_in_state(self):
+        status, result = self.call("POST", "/api/gacha/favorites", body=json.dumps({"level_id": 3, "favorite": True}))
+        self.assertEqual(status, 200)
+        self.assertEqual(result["favorite_ids"], [3])
+        status, state = self.call("GET", "/api/gacha/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["favorite_ids"], [3])
+        other_session = server.new_session_token()
+        with server.db_connection() as con:
+            con.execute("""INSERT INTO accounts
+                (id,nickname,registered_nickname,nickname_key,password_salt,password_hash,
+                 recovery_salt,recovery_hash,token_hash,avatar_id,color_id,created_at)
+                VALUES(2,'OtherUser','OtherUser','otheruser',x'00',x'00',x'00',x'00',?, 'avatar1','violet',1)""",
+                (server.token_hash("other-account"),))
+            con.execute("INSERT INTO account_sessions(token_hash,account_id,expires_at,created_at) VALUES(?,?,?,?)",
+                (server.token_hash(other_session), 2, server.now_ts() + 3600, server.now_ts()))
+        status, other_state = self.call("GET", "/api/gacha/state", extra_headers={"Cookie": f"{server.SESSION_COOKIE}={other_session}"})
+        self.assertEqual(status, 200)
+        self.assertEqual(other_state["favorite_ids"], [])
+        status, result = self.call("POST", "/api/gacha/favorites", body=json.dumps({"level_id": 3, "favorite": False}))
+        self.assertEqual(status, 200)
+        self.assertEqual(result["favorite_ids"], [])
+
+    def test_favorites_reject_invalid_or_unauthenticated_changes(self):
+        status, _ = self.call("POST", "/api/gacha/favorites", body=json.dumps({"level_id": True, "favorite": True}))
+        self.assertEqual(status, 400)
+        status, _ = self.call("POST", "/api/gacha/favorites", body=json.dumps({"level_id": 3, "favorite": True}), authenticated=False)
+        self.assertEqual(status, 401)
+
     def test_open_consumes_body_and_keeps_http_connection_synchronized(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         conn.request("POST", "/api/gacha/open", body="{}", headers=self.headers)

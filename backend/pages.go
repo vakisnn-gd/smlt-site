@@ -53,11 +53,11 @@ func serveAppPage(w http.ResponseWriter, r *http.Request, frontendDir string) bo
 			content = `<main class="page"><h1>SMLT Chats</h1><p>Community chat rooms.</p><p><a href="https://chat.smlt.lol/">Open the chat separately</a></p></main>`
 		}
 	case "/gacha":
-		meta = pageMeta{"SMLT — гача", "Случайные уровни Global Demonlist и личная коллекция.", "https://smlt.lol" + requestPath}
-		content = `<main class="page"><h1>Демон-гача</h1><p>Случайные уровни Global Demonlist и личная коллекция.</p></main>`
+		meta = pageMeta{"SMLT — гача", "Случайные сложные демоны и личная коллекция карточек.", "https://smlt.lol" + requestPath}
+		content = `<main class="page"><h1>Демон-гача</h1><p>Случайные сложные демоны и личная коллекция карточек.</p></main>`
 		if isEnglish {
-			meta.title, meta.description = "SMLT Gacha", "Random Global Demonlist levels and your personal collection."
-			content = `<main class="page"><h1>Demon Gacha</h1><p>Random Global Demonlist levels and your personal collection.</p></main>`
+			meta.title, meta.description = "SMLT Gacha", "Random extreme demon levels and your card collection."
+			content = `<main class="page"><h1>Demon Gacha</h1><p>Random extreme demon levels and your card collection.</p></main>`
 		}
 	case "/tools":
 		meta = pageMeta{"SMLT — инструменты", "Инструменты SMLT для сравнения и изучения игроков.", "https://smlt.lol" + requestPath}

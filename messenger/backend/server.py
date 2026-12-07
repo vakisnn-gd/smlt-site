@@ -38,7 +38,7 @@ PROFILE_API = frozenset({
     "/api/auth/recover", "/api/auth/profile", "/api/auth/logout",
 })
 GACHA_ORIGIN = "https://smlt.lol"
-GACHA_API = frozenset({"/api/gacha/catalog", "/api/gacha/state", "/api/gacha/open"})
+GACHA_API = frozenset({"/api/gacha/catalog", "/api/gacha/state", "/api/gacha/open", "/api/gacha/favorites"})
 GACHA_PACK_SECONDS = 600
 GACHA_PACK_CAP = 10
 GACHA_CARDS_PER_PACK = 5
@@ -212,6 +212,10 @@ def db_init():
             level_id INTEGER NOT NULL, rarity TEXT NOT NULL, holo INTEGER NOT NULL, opened_at INTEGER NOT NULL,
             FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_gacha_cards_account_opened ON gacha_cards(account_id, id DESC)")
+        con.execute("""CREATE TABLE IF NOT EXISTS gacha_favorites (
+            account_id INTEGER NOT NULL, level_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
+            PRIMARY KEY(account_id, level_id), FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_gacha_favorites_account ON gacha_favorites(account_id, created_at DESC)")
         con.execute("""CREATE TABLE IF NOT EXISTS registration_ips (
             ip_hash TEXT NOT NULL, account_id INTEGER NOT NULL UNIQUE, created_at INTEGER NOT NULL,
             FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
@@ -514,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 levels = fetch_gacha_levels()
             except (OSError, ValueError, KeyError):
-                return self.send_json({"error": "Не удалось загрузить Global Demonlist."}, 502)
+                return self.send_json({"error": "Не удалось загрузить список уровней."}, 502)
             return self.send_json({"levels": levels, "source": "Global Demonlist", "updated_at": GACHA_CACHE["updated_at"]})
         if parsed.path == "/api/gacha/state":
             if not self.require_mutation_origin():
@@ -535,13 +539,15 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("UPDATE gacha_pack_bank SET packs=?,next_pack_at=? WHERE account_id=?", (packs, next_pack_at, account[0]))
                 rows = con.execute("""SELECT level_id,rarity,holo,COUNT(*),MAX(opened_at),MAX(id)
                     FROM gacha_cards WHERE account_id=? GROUP BY level_id,rarity,holo ORDER BY MAX(id) DESC""", (account[0],)).fetchall()
+                favorite_ids = [row[0] for row in con.execute(
+                    "SELECT level_id FROM gacha_favorites WHERE account_id=? ORDER BY created_at DESC,level_id", (account[0],)).fetchall()]
             try:
                 catalog = {level["id"]: level for level in fetch_gacha_levels()}
             except (OSError, ValueError, KeyError):
                 catalog = {}
             cards = [{"level": catalog.get(row[0], {"id": row[0], "name": f"Unknown level {row[0]}", "placement": 0, "points": "", "holder": "", "verification_url": ""}),
                       "rarity": row[1], "holo": bool(row[2]), "copies": row[3], "last_opened_at": row[4], "id": row[5]} for row in rows]
-            return self.send_json({"account": account_payload(account), "bank": gacha_bank_payload(packs, next_pack_at, now), "cards": cards, "total_cards": sum(card["copies"] for card in cards)})
+            return self.send_json({"account": account_payload(account), "bank": gacha_bank_payload(packs, next_pack_at, now), "cards": cards, "favorite_ids": favorite_ids, "total_cards": sum(card["copies"] for card in cards)})
         if parsed.path == "/api/friends":
             with db_connection() as con:
                 account = self.current_account(con)
@@ -624,6 +630,26 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.require_mutation_origin():
             return
+        if self.path == "/api/gacha/favorites":
+            payload = self.read_json()
+            if not isinstance(payload, dict) or type(payload.get("level_id")) is not int or payload["level_id"] < 1 or type(payload.get("favorite")) is not bool:
+                return self.send_json({"error": "Некорректная карточка."}, 400)
+            if not self.allow("gacha_favorite", 60, 60):
+                return self.send_json({"error": "Слишком много изменений избранного. Попробуйте позже."}, 429)
+            with LOCK, db_connection() as con:
+                con.execute("BEGIN IMMEDIATE")
+                account = self.current_account(con)
+                if not account:
+                    con.rollback()
+                    return self.send_json({"error": "Войдите в аккаунт SMLT Max."}, 401)
+                if payload["favorite"]:
+                    con.execute("INSERT INTO gacha_favorites(account_id,level_id,created_at) VALUES(?,?,?) ON CONFLICT(account_id,level_id) DO NOTHING",
+                                (account[0], payload["level_id"], now_ts()))
+                else:
+                    con.execute("DELETE FROM gacha_favorites WHERE account_id=? AND level_id=?", (account[0], payload["level_id"]))
+                favorite_ids = [row[0] for row in con.execute(
+                    "SELECT level_id FROM gacha_favorites WHERE account_id=? ORDER BY created_at DESC,level_id", (account[0],)).fetchall()]
+            return self.send_json({"favorite_ids": favorite_ids})
         if self.path == "/api/gacha/open":
             payload = self.read_json()
             if not isinstance(payload, dict):
@@ -638,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError, KeyError):
                 return self.send_json({"error": "Список уровней временно недоступен."}, 502)
             if not levels:
-                return self.send_json({"error": "В Global Demonlist пока нет карточек."}, 502)
+                return self.send_json({"error": "В списке пока нет карточек."}, 502)
             now = now_ts()
             with LOCK, db_connection() as con:
                 con.execute("BEGIN IMMEDIATE")

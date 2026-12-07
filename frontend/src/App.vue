@@ -96,7 +96,7 @@ function updatePageMeta() {
   }
   const descriptions = {
     leaderboard: lang.value === 'en' ? 'SMLT community leaderboard and player achievements.' : 'Рейтинг и достижения игроков сообщества SMLT.',
-    gacha: lang.value === 'en' ? 'Random Global Demonlist levels and your personal collection.' : 'Случайные уровни Global Demonlist и личная коллекция.',
+    gacha: lang.value === 'en' ? 'Random extreme demon levels and your card collection.' : 'Случайные сложные демоны и личная коллекция карточек.',
     events: lang.value === 'en' ? 'SMLT events and collaborations.' : 'Ивенты и коллабы сообщества SMLT.',
     chats: lang.value === 'en' ? 'SMLT community chat rooms.' : 'Комнаты чата сообщества SMLT.',
     tools: lang.value === 'en' ? 'SMLT tools for comparing and exploring players.' : 'Инструменты SMLT для сравнения и изучения игроков.',
