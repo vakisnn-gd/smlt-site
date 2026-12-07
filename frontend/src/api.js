@@ -1,16 +1,29 @@
 async function request(path, options = {}) {
-  const response = await fetch(path, {
-    credentials: 'same-origin',
-    ...options,
-    headers: options.body ? {'Content-Type': 'application/json', ...(options.headers || {})} : options.headers,
-  })
-  const data = await response.json().catch(() => ({}))
-  if (!response.ok || data.success === false) {
-    const error = new Error(data.message || `HTTP ${response.status}`)
-    error.status = response.status
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), !options.method || options.method === 'GET' ? 8000 : 30000)
+  try {
+    const response = await fetch(path, {
+      credentials: 'same-origin',
+      ...options,
+      signal: controller.signal,
+      headers: options.body ? {'Content-Type': 'application/json', ...(options.headers || {})} : options.headers,
+    })
+    const data = await response.json().catch(error => {
+      if (controller.signal.aborted) throw error
+      return {}
+    })
+    if (!response.ok || data.success === false) {
+      const error = new Error(data.message || `HTTP ${response.status}`)
+      error.status = response.status
+      throw error
+    }
+    return data
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('Request timed out')
     throw error
+  } finally {
+    clearTimeout(timeout)
   }
-  return data
 }
 
 export const api = {

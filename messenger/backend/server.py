@@ -15,6 +15,8 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -29,7 +31,24 @@ STALE_SECONDS = 90
 SESSION_SECONDS = 30 * 24 * 60 * 60
 PASSWORD_ITERATIONS = 310_000
 MAX_NICK, MAX_ROOM_NAME, MAX_MESSAGE = 32, 64, 2000
-ALLOWED_ORIGINS = {"https://max.smlt.lol", "https://chat.smlt.lol"}
+CHAT_ORIGIN = "https://chat.smlt.lol"
+PROFILE_ORIGIN = "https://max.smlt.lol"
+PROFILE_API = frozenset({
+    "/api/auth/me", "/api/auth/login", "/api/auth/register",
+    "/api/auth/recover", "/api/auth/profile", "/api/auth/logout",
+})
+GACHA_ORIGIN = "https://smlt.lol"
+GACHA_API = frozenset({"/api/gacha/catalog", "/api/gacha/state", "/api/gacha/open"})
+GACHA_PACK_SECONDS = 600
+GACHA_PACK_CAP = 10
+GACHA_CARDS_PER_PACK = 5
+GACHA_LEVELS_URL = "https://api.demonlist.org/level/classic/list?limit=5000"
+GACHA_CACHE_SECONDS = 900
+GACHA_CACHE_LOCK = threading.Lock()
+GACHA_CACHE = {"levels": None, "expires": 0, "updated_at": 0}
+SESSION_COOKIE = "__Host-messenger_session"
+SESSION_PREFIX = "v2."
+INVITE_PREFIX = "v1."
 AVATARS = {
     **{f"avatar{i}": f"avatar{i}" for i in range(1, 21)},
     **{name: "legacy" for name in ("moon", "sun", "star", "fox", "cat", "dog", "frog", "owl", "ghost", "robot", "coffee", "leaf")},
@@ -45,6 +64,43 @@ def now_ts():
 
 def token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
+
+
+def new_session_token():
+    return SESSION_PREFIX + secrets.token_urlsafe(32)
+
+
+def room_invite(code):
+    encoded = base64.urlsafe_b64encode(code.encode("utf-8")).rstrip(b"=")
+    signature = hmac.new(KEY, b"messenger-room-invite:v1:" + encoded, hashlib.sha256).hexdigest()
+    return INVITE_PREFIX + encoded.decode("ascii") + "." + signature
+
+
+def room_reference(value):
+    raw = str(value or "").strip()
+    if not raw.startswith(INVITE_PREFIX):
+        return clean_text(raw, 128), False
+    if len(raw) > 800 or not raw.isascii():
+        return "", False
+    encoded, separator, _ = raw[len(INVITE_PREFIX):].partition(".")
+    if not separator:
+        return "", False
+    try:
+        padding = "=" * (-len(encoded) % 4)
+        code = base64.b64decode(encoded + padding, altchars=b"-_", validate=True).decode("utf-8")
+    except ValueError:
+        return "", False
+    if not code or clean_text(code, 128) != code or not hmac.compare_digest(raw, room_invite(code)):
+        return "", False
+    return code, True
+
+
+def room_owner(row, identity):
+    return bool(identity and row[1] == identity)
+
+
+def room_payload(row, identity):
+    return {"code": row[0], "name": row[2], "owner": room_owner(row, identity), "invite": room_invite(row[0])}
 
 
 def clean_text(value, limit):
@@ -144,6 +200,18 @@ def db_init():
             expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
             FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_account_sessions_expiry ON account_sessions(expires_at)")
+        con.execute("""CREATE TABLE IF NOT EXISTS gacha_progress (
+            account_id INTEGER NOT NULL, level_id INTEGER NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL,
+            PRIMARY KEY(account_id, level_id), FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_gacha_progress_account_status ON gacha_progress(account_id, status)")
+        con.execute("""CREATE TABLE IF NOT EXISTS gacha_pack_bank (
+            account_id INTEGER PRIMARY KEY, packs INTEGER NOT NULL, next_pack_at INTEGER NOT NULL,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS gacha_cards (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, pack_id TEXT NOT NULL,
+            level_id INTEGER NOT NULL, rarity TEXT NOT NULL, holo INTEGER NOT NULL, opened_at INTEGER NOT NULL,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_gacha_cards_account_opened ON gacha_cards(account_id, id DESC)")
         con.execute("""CREATE TABLE IF NOT EXISTS registration_ips (
             ip_hash TEXT NOT NULL, account_id INTEGER NOT NULL UNIQUE, created_at INTEGER NOT NULL,
             FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
@@ -174,6 +242,86 @@ def migrate_bodies():
         for mid, body in rows:
             con.execute("UPDATE messages SET body=?,body_enc=1 WHERE id=?", (encrypt_body(body), mid))
         return len(rows)
+
+
+def fetch_gacha_levels():
+    now = time.time()
+    with GACHA_CACHE_LOCK:
+        cached = GACHA_CACHE["levels"]
+        if cached is not None and GACHA_CACHE["expires"] > now:
+            return cached
+        request = urllib.request.Request(GACHA_LEVELS_URL, headers={"User-Agent": "SMLT-Gacha/1.0"})
+        try:
+            with urllib.request.urlopen(request, timeout=12) as response:
+                if response.status != 200:
+                    raise OSError(f"Global Demonlist returned HTTP {response.status}")
+                raw = response.read(4 << 20)
+                if len(raw) >= 4 << 20:
+                    raise ValueError("Global Demonlist catalog is too large")
+            payload = json.loads(raw)
+            levels = payload["data"]["levels"]
+            normalized = []
+            for level in levels:
+                try:
+                    item = {
+                        "id": int(level["id"]),
+                        "name": clean_text(level["name"], 128),
+                        "placement": int(level["placement"]),
+                        "points": str(level.get("points", "")),
+                        "holder": clean_text(level.get("holder", ""), 64),
+                        "verification_url": str(level.get("verification_url", "")),
+                        "ingame_id": int(level.get("ingame_id", 0)),
+                    }
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if item["id"] > 0 and item["placement"] > 0 and item["name"]:
+                    normalized.append(item)
+            if not normalized:
+                raise ValueError("Global Demonlist catalog is empty")
+            GACHA_CACHE.update(levels=normalized, expires=now + GACHA_CACHE_SECONDS, updated_at=now_ts())
+            return normalized
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            if cached is not None:
+                return cached
+            raise
+
+
+def gacha_rarity(placement):
+    if placement == 1:
+        return "apex"
+    if placement <= 10:
+        return "mythic"
+    if placement <= 35:
+        return "legendary"
+    if placement <= 100:
+        return "epic"
+    if placement <= 260:
+        return "rare"
+    if placement <= 640:
+        return "uncommon"
+    return "common"
+
+
+def reconcile_gacha_bank(packs, next_pack_at, now):
+    packs = max(0, min(GACHA_PACK_CAP, int(packs)))
+    next_pack_at = int(next_pack_at)
+    if packs >= GACHA_PACK_CAP:
+        return GACHA_PACK_CAP, 0
+    if next_pack_at and now >= next_pack_at:
+        earned = 1 + (now - next_pack_at) // GACHA_PACK_SECONDS
+        packs = min(GACHA_PACK_CAP, packs + earned)
+        if packs >= GACHA_PACK_CAP:
+            return GACHA_PACK_CAP, 0
+        next_pack_at += earned * GACHA_PACK_SECONDS
+    return packs, next_pack_at
+
+
+def gacha_bank_payload(packs, next_pack_at, now):
+    seconds = max(0, int(next_pack_at) - int(now)) if packs < GACHA_PACK_CAP and next_pack_at else 0
+    return {"packs": int(packs), "max_packs": GACHA_PACK_CAP, "cards_per_pack": GACHA_CARDS_PER_PACK,
+            "next_pack_at": int(next_pack_at), "seconds_until_next": seconds}
+
+
 
 
 def json_bytes(value):
@@ -237,6 +385,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_profile_cors_headers()
         for name, val in headers:
             self.send_header(name, val)
         self.send_header("Content-Length", str(len(data)))
@@ -252,13 +401,54 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return None
 
+    def profile_api_request(self):
+        return self.path in PROFILE_API and self.headers.get("Host") == "chat.smlt.lol"
+
+    def gacha_api_request(self):
+        return self.path in GACHA_API and self.headers.get("Host") == "chat.smlt.lol"
+
+    def send_profile_cors_headers(self):
+        origin = self.headers.get("Origin")
+        if self.profile_api_request():
+            self.send_header("Vary", "Origin")
+            allowed = origin == PROFILE_ORIGIN or (origin == GACHA_ORIGIN and self.path == "/api/auth/me")
+            if allowed:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Credentials", "true")
+        elif self.gacha_api_request():
+            self.send_header("Vary", "Origin")
+            if origin == GACHA_ORIGIN:
+                self.send_header("Access-Control-Allow-Origin", GACHA_ORIGIN)
+                self.send_header("Access-Control-Allow-Credentials", "true")
+
+    def do_OPTIONS(self):
+        origin = self.headers.get("Origin")
+        if self.profile_api_request() and (origin == PROFILE_ORIGIN or (origin == GACHA_ORIGIN and self.path == "/api/auth/me")):
+            method = "GET" if self.path == "/api/auth/me" else "POST"
+        elif self.gacha_api_request() and origin == GACHA_ORIGIN:
+            requested_method = self.headers.get("Access-Control-Request-Method")
+            allowed_methods = {"GET"} if self.path in {"/api/gacha/catalog", "/api/gacha/state"} else {"POST"}
+            method = requested_method if requested_method in allowed_methods else ""
+        else:
+            return self.send_error(403)
+        requested_headers = {name.strip().lower() for name in self.headers.get("Access-Control-Request-Headers", "").split(",") if name.strip()}
+        if not method or (self.profile_api_request() and self.headers.get("Access-Control-Request-Method") != method) or requested_headers - {"content-type"}:
+            return self.send_error(403)
+        self.send_response(204)
+        self.send_profile_cors_headers()
+        self.send_header("Access-Control-Allow-Methods", method)
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
     def origin_ok(self):
-        return self.headers.get("Origin", "") in ALLOWED_ORIGINS
+        origin = self.headers.get("Origin")
+        return origin == CHAT_ORIGIN or (origin == PROFILE_ORIGIN and self.profile_api_request()) or (origin == GACHA_ORIGIN and (self.gacha_api_request() or (self.profile_api_request() and self.path == "/api/auth/me")))
 
     def cookie_token(self):
         try:
             cookie = SimpleCookie(self.headers.get("Cookie", ""))
-            return cookie["messenger_session"].value if "messenger_session" in cookie else ""
+            session = cookie[SESSION_COOKIE].value if SESSION_COOKIE in cookie else ""
+            return session if session.startswith(SESSION_PREFIX) else ""
         except (CookieError, KeyError, ValueError):
             return ""
 
@@ -272,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
         return row
 
     def session_cookie(self, raw, max_age=SESSION_SECONDS):
-        return ("Set-Cookie", f"messenger_session={raw}; Domain=.smlt.lol; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax")
+        return ("Set-Cookie", f"{SESSION_COOKIE}={raw}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict")
 
     def has_session(self):
         if not self.cookie_token():
@@ -288,7 +478,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def identity_hash(self, con, guest_token):
         account = self.current_account(con)
-        return account[4] if account else token_hash(guest_token)
+        if account:
+            return account[4]
+        return token_hash(guest_token) if len(guest_token) >= 32 else ""
+
+    def known_room_member(self, con, room, row, identity, account):
+        if row and (room_owner(row, identity) or self.member(con, room, identity)):
+            return True
+        if account and con.execute("SELECT 1 FROM account_rooms WHERE account_id=? AND room=?", (account[0], room)).fetchone():
+            return True
+        # Restore access for historical guests who still hold their original author credential.
+        return con.execute("SELECT 1 FROM messages WHERE room=? AND author_token=? LIMIT 1", (room, identity)).fetchone() is not None
 
     def cleanup(self, con):
         con.execute("DELETE FROM participants WHERE last_seen<?", (now_ts() - STALE_SECONDS,))
@@ -310,6 +510,38 @@ class Handler(BaseHTTPRequestHandler):
             if not account:
                 return self.send_json({"authenticated": False}, 401)
             return self.send_json({"authenticated": True, "account": account_payload(account)})
+        if parsed.path == "/api/gacha/catalog":
+            try:
+                levels = fetch_gacha_levels()
+            except (OSError, ValueError, KeyError):
+                return self.send_json({"error": "Не удалось загрузить Global Demonlist."}, 502)
+            return self.send_json({"levels": levels, "source": "Global Demonlist", "updated_at": GACHA_CACHE["updated_at"]})
+        if parsed.path == "/api/gacha/state":
+            if not self.require_mutation_origin():
+                return
+            now = now_ts()
+            with LOCK, db_connection() as con:
+                con.execute("BEGIN IMMEDIATE")
+                account = self.current_account(con)
+                if not account:
+                    con.rollback()
+                    return self.send_json({"error": "Войдите в аккаунт SMLT Max."}, 401)
+                row = con.execute("SELECT packs,next_pack_at FROM gacha_pack_bank WHERE account_id=?", (account[0],)).fetchone()
+                if row is None:
+                    packs, next_pack_at = 1, now + GACHA_PACK_SECONDS
+                    con.execute("INSERT INTO gacha_pack_bank(account_id,packs,next_pack_at) VALUES(?,?,?)", (account[0], packs, next_pack_at))
+                else:
+                    packs, next_pack_at = reconcile_gacha_bank(row[0], row[1], now)
+                    con.execute("UPDATE gacha_pack_bank SET packs=?,next_pack_at=? WHERE account_id=?", (packs, next_pack_at, account[0]))
+                rows = con.execute("""SELECT level_id,rarity,holo,COUNT(*),MAX(opened_at),MAX(id)
+                    FROM gacha_cards WHERE account_id=? GROUP BY level_id,rarity,holo ORDER BY MAX(id) DESC""", (account[0],)).fetchall()
+            try:
+                catalog = {level["id"]: level for level in fetch_gacha_levels()}
+            except (OSError, ValueError, KeyError):
+                catalog = {}
+            cards = [{"level": catalog.get(row[0], {"id": row[0], "name": f"Unknown level {row[0]}", "placement": 0, "points": "", "holder": "", "verification_url": ""}),
+                      "rarity": row[1], "holo": bool(row[2]), "copies": row[3], "last_opened_at": row[4], "id": row[5]} for row in rows]
+            return self.send_json({"account": account_payload(account), "bank": gacha_bank_payload(packs, next_pack_at, now), "cards": cards, "total_cards": sum(card["copies"] for card in cards)})
         if parsed.path == "/api/friends":
             with db_connection() as con:
                 account = self.current_account(con)
@@ -359,12 +591,12 @@ class Handler(BaseHTTPRequestHandler):
                 account = self.current_account(con)
                 if not account:
                     return self.send_json({"error": "Войдите в аккаунт."}, 401)
-                rows = con.execute("""SELECT r.code,r.name,r.owner_token FROM account_rooms ar
+                rows = con.execute("""SELECT r.code,r.owner_token,r.name FROM account_rooms ar
                     JOIN rooms r ON r.code=ar.room WHERE ar.account_id=? ORDER BY ar.added_at DESC""", (account[0],)).fetchall()
-            return self.send_json({"rooms": [{"code": row[0], "name": row[1], "owner": row[2] == account[4]} for row in rows]})
+            return self.send_json({"rooms": [room_payload(row, account[4]) for row in rows]})
         if parsed.path == "/api/messages":
             query = parse_qs(parsed.query)
-            room = clean_text(query.get("room", [""])[0], 128)
+            room = clean_text(self.headers.get("X-Room-Code") or query.get("room", [""])[0], 128)
             guest_token = self.headers.get("X-Author-Token", "")[:256]
             try:
                 after = max(0, int(query.get("after", [0])[0]))
@@ -386,12 +618,58 @@ class Handler(BaseHTTPRequestHandler):
                     LEFT JOIN accounts a ON a.token_hash=m.author_token
                     WHERE m.room=? AND m.id>? ORDER BY m.id LIMIT 100""", (room, after)).fetchall()
             messages = [{"id": mid, "nickname": nick, "body": decrypt_body(body), "created_at": created, "mine": bool(author and author == identity), "avatar_id": avatar if avatar in AVATARS else DEFAULT_AVATAR, "color_id": color if color in COLORS else DEFAULT_COLOR, "registered_nickname": registered_nick} for mid, nick, body, created, author, avatar, color, registered_nick in rows]
-            return self.send_json({"messages": messages, "room": {"code": rr[0], "name": rr[2], "owner": rr[1] == identity}})
+            return self.send_json({"messages": messages, "room": room_payload(rr, identity)})
         self.send_error(404)
 
     def do_POST(self):
         if not self.require_mutation_origin():
             return
+        if self.path == "/api/gacha/open":
+            payload = self.read_json()
+            if not isinstance(payload, dict):
+                return self.send_json({"error": "Некорректный запрос."}, 400)
+            if not self.allow("gacha_open", 12, 60):
+                return self.send_json({"error": "Слишком много открытий паков. Попробуйте позже."}, 429)
+            with db_connection() as con:
+                if not self.current_account(con):
+                    return self.send_json({"error": "Войдите в аккаунт SMLT Max."}, 401)
+            try:
+                levels = fetch_gacha_levels()
+            except (OSError, ValueError, KeyError):
+                return self.send_json({"error": "Список уровней временно недоступен."}, 502)
+            if not levels:
+                return self.send_json({"error": "В Global Demonlist пока нет карточек."}, 502)
+            now = now_ts()
+            with LOCK, db_connection() as con:
+                con.execute("BEGIN IMMEDIATE")
+                account = self.current_account(con)
+                if not account:
+                    con.rollback()
+                    return self.send_json({"error": "Войдите в аккаунт SMLT Max."}, 401)
+                row = con.execute("SELECT packs,next_pack_at FROM gacha_pack_bank WHERE account_id=?", (account[0],)).fetchone()
+                if row is None:
+                    packs, next_pack_at = 1, now + GACHA_PACK_SECONDS
+                else:
+                    packs, next_pack_at = reconcile_gacha_bank(row[0], row[1], now)
+                if packs < 1:
+                    con.execute("INSERT INTO gacha_pack_bank(account_id,packs,next_pack_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET packs=excluded.packs,next_pack_at=excluded.next_pack_at", (account[0], packs, next_pack_at))
+                    con.commit()
+                    return self.send_json({"error": "Пак закончился. Следующий появится по таймеру.", "bank": gacha_bank_payload(packs, next_pack_at, now)}, 409)
+                pack_id = secrets.token_urlsafe(12)
+                opened = []
+                for _ in range(GACHA_CARDS_PER_PACK):
+                    level = secrets.choice(levels)
+                    rarity = gacha_rarity(level["placement"])
+                    holo = secrets.randbelow(100) < 10
+                    cur = con.execute("INSERT INTO gacha_cards(account_id,pack_id,level_id,rarity,holo,opened_at) VALUES(?,?,?,?,?,?)", (account[0], pack_id, level["id"], rarity, int(holo), now))
+                    opened.append({"id": cur.lastrowid, "level": level, "rarity": rarity, "holo": holo})
+                was_full = packs >= GACHA_PACK_CAP
+                packs -= 1
+                if was_full or not next_pack_at:
+                    next_pack_at = now + GACHA_PACK_SECONDS
+                con.execute("INSERT INTO gacha_pack_bank(account_id,packs,next_pack_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET packs=excluded.packs,next_pack_at=excluded.next_pack_at", (account[0], packs, next_pack_at))
+                con.commit()
+            return self.send_json({"pack": opened, "bank": gacha_bank_payload(packs, next_pack_at, now), "cards_added": GACHA_CARDS_PER_PACK}, 201)
         if self.path == "/api/friends/requests":
             if not self.allow("friend_request", 12, 300):
                 return self.send_json({"error": "Слишком много запросов в друзья. Попробуйте позже."}, 429)
@@ -490,7 +768,7 @@ class Handler(BaseHTTPRequestHandler):
             recovery = new_recovery_code()
             recovery_salt = secrets.token_bytes(16)
             canonical_hash = token_hash(secrets.token_urlsafe(32))
-            session = secrets.token_urlsafe(32)
+            session = new_session_token()
             ip_hash = self.ip_digest()
             with LOCK, db_connection() as con:
                 con.execute("BEGIN IMMEDIATE")
@@ -527,7 +805,7 @@ class Handler(BaseHTTPRequestHandler):
                 valid = bool(account and valid_input and hmac.compare_digest(candidate, account[6]))
                 if not valid:
                     return self.send_json({"error": "Неверный ник или пароль."}, 401)
-                session = secrets.token_urlsafe(32)
+                session = new_session_token()
                 con.execute("DELETE FROM account_sessions WHERE expires_at<?", (now_ts(),))
                 con.execute("INSERT INTO account_sessions(token_hash,account_id,expires_at,created_at) VALUES(?,?,?,?)", (token_hash(session), account[0], now_ts() + SESSION_SECONDS, now_ts()))
             return self.send_json({"ok": True, "account": account_payload(account)}, headers=(self.session_cookie(session),))
@@ -555,7 +833,7 @@ class Handler(BaseHTTPRequestHandler):
                 new_recovery_salt = secrets.token_bytes(16)
                 con.execute("UPDATE accounts SET password_salt=?,password_hash=?,recovery_salt=?,recovery_hash=? WHERE id=?", (new_salt, password_hash(password, new_salt), new_recovery_salt, password_hash(new_recovery, new_recovery_salt), account[0]))
                 con.execute("DELETE FROM account_sessions WHERE account_id=?", (account[0],))
-                session = secrets.token_urlsafe(32)
+                session = new_session_token()
                 con.execute("INSERT INTO account_sessions(token_hash,account_id,expires_at,created_at) VALUES(?,?,?,?)", (token_hash(session), account[0], now_ts() + SESSION_SECONDS, now_ts()))
                 con.commit()
                 profile = con.execute("SELECT nickname,avatar_id,color_id,registered_nickname FROM accounts WHERE id=?", (account[0],)).fetchone()
@@ -629,7 +907,7 @@ class Handler(BaseHTTPRequestHandler):
                 account = self.current_account(con)
                 if account:
                     con.execute("INSERT INTO account_rooms(account_id,room,added_at) VALUES(?,?,?)", (account[0], code, now_ts()))
-            return self.send_json({"ok": True, "code": code, "name": "Новая комната"})
+            return self.send_json({"ok": True, "code": code, "name": "Новая комната", "invite": room_invite(code)})
 
         if self.path == "/api/rooms/join":
             if not self.allow("join", 30, 60):
@@ -637,7 +915,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.read_json()
             payload = payload if isinstance(payload, dict) else {}
             raw = str(payload.get("nickname", ""))
-            room = clean_text(payload.get("room"), 128)
+            room, invited = room_reference(payload.get("room"))
             nick = nick_value(raw)
             guest_token = str(payload.get("author_token", ""))[:256]
             avatar = str(payload.get("avatar_id", DEFAULT_AVATAR))
@@ -651,11 +929,10 @@ class Handler(BaseHTTPRequestHandler):
                 if account:
                     nick, avatar, color = account[1], account[2], account[3]
                 rr = self.room_row(con, room)
+                if (not invited or not rr) and not self.known_room_member(con, room, rr, identity, account):
+                    return self.send_json({"error": "Комната не найдена.", "code": "ROOM_NOT_FOUND"}, 404)
                 if not rr:
-                    legacy = con.execute("SELECT 1 FROM messages WHERE room=? LIMIT 1", (room,)).fetchone()
-                    if not legacy:
-                        return self.send_json({"error": "Комната не найдена.", "code": "ROOM_NOT_FOUND"}, 404)
-                    con.execute("INSERT OR IGNORE INTO rooms(code,owner_token,name) VALUES(?,?,?)", (room, "", "Новая комната"))
+                    con.execute("INSERT INTO rooms(code,owner_token,name) VALUES(?,?,?)", (room, "", "Новая комната"))
                     rr = self.room_row(con, room)
                 existing = con.execute("SELECT token_hash FROM participants WHERE room=? AND nickname_key=?", (room, nick_key(nick))).fetchone()
                 if existing and existing[0] != identity:
@@ -666,7 +943,7 @@ class Handler(BaseHTTPRequestHandler):
                     avatar_id=excluded.avatar_id,color_id=excluded.color_id""", (room, identity, nick, nick_key(nick), now_ts(), avatar, color))
                 if account:
                     con.execute("INSERT OR IGNORE INTO account_rooms(account_id,room,added_at) VALUES(?,?,?)", (account[0], room, now_ts()))
-            return self.send_json({"ok": True, "room": {"code": rr[0], "name": rr[2], "owner": rr[1] == identity}})
+            return self.send_json({"ok": True, "room": room_payload(rr, identity)})
 
         if self.path == "/api/messages":
             if not self.allow("message", 12, 10):
@@ -713,14 +990,19 @@ class Handler(BaseHTTPRequestHandler):
 
         self.send_error(404)
 
+    def managed_room(self, payload):
+        if self.path == "/api/rooms":
+            return clean_text(payload.get("room"), 128)
+        return clean_text(self.path[len("/api/rooms/"):], 128)
+
     def do_PATCH(self):
         if not self.require_mutation_origin():
             return
-        if not self.path.startswith("/api/rooms/"):
+        if self.path != "/api/rooms" and not self.path.startswith("/api/rooms/"):
             return self.send_error(404)
-        room = clean_text(self.path[len("/api/rooms/"):], 128)
         payload = self.read_json()
         payload = payload if isinstance(payload, dict) else {}
+        room = self.managed_room(payload)
         guest_token = str(payload.get("author_token", ""))[:256]
         name = clean_text(payload.get("name"), MAX_ROOM_NAME)
         if not name:
@@ -730,7 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
             rr = self.room_row(con, room)
             if not rr:
                 return self.send_json({"error": "Комната не найдена.", "code": "ROOM_NOT_FOUND"}, 404)
-            if rr[1] != identity:
+            if not room_owner(rr, identity):
                 return self.send_json({"error": "Переименовать может только создатель."}, 403)
             con.execute("UPDATE rooms SET name=? WHERE code=?", (name, room))
         return self.send_json({"ok": True, "name": name})
@@ -738,16 +1020,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self.require_mutation_origin():
             return
-        if self.path.startswith("/api/rooms/"):
-            room = clean_text(self.path[len("/api/rooms/"):], 128)
+        if self.path == "/api/rooms" or self.path.startswith("/api/rooms/"):
             payload = self.read_json()
-            guest_token = str((payload or {}).get("author_token", ""))[:256] if isinstance(payload, dict) else ""
+            payload = payload if isinstance(payload, dict) else {}
+            room = self.managed_room(payload)
+            guest_token = str(payload.get("author_token", ""))[:256]
             with LOCK, db_connection() as con:
                 identity = self.identity_hash(con, guest_token)
                 rr = self.room_row(con, room)
                 if not rr:
                     return self.send_json({"error": "Комната уже удалена.", "code": "ROOM_NOT_FOUND"}, 404)
-                if rr[1] != identity:
+                if not room_owner(rr, identity):
                     return self.send_json({"error": "Удалить может только создатель."}, 403)
                 con.execute("DELETE FROM messages WHERE room=?", (room,))
                 con.execute("DELETE FROM participants WHERE room=?", (room,))
@@ -767,6 +1050,8 @@ class Handler(BaseHTTPRequestHandler):
         guest_token = str(payload.get("author_token", ""))[:256]
         with LOCK, db_connection() as con:
             identity = self.identity_hash(con, guest_token)
+            if not identity:
+                return self.send_json({"error": "Сообщение не найдено или оно не ваше."}, 403)
             cur = con.execute("DELETE FROM messages WHERE id=? AND room=? AND author_token=?", (mid, room, identity))
         if not cur.rowcount:
             return self.send_json({"error": "Сообщение не найдено или оно не ваше."}, 403)

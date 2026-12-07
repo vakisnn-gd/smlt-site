@@ -37,6 +37,7 @@ onBeforeUnmount(() => clearTimeout(brandClickTimer))
         <button :class="{active: view === 'events'}" :aria-current="view === 'events' ? 'page' : undefined" @click="go('events')">{{ lang === 'en' ? 'Events' : 'Ивенты' }}</button>
         <button :class="{active: view === 'chats'}" :aria-current="view === 'chats' ? 'page' : undefined" @click="go('chats')">{{ lang === 'en' ? 'Chats' : 'Чаты' }}</button>
         <button :class="{active: view === 'tools'}" :aria-current="view === 'tools' ? 'page' : undefined" @click="go('tools')">{{ lang === 'en' ? 'Tools' : 'Инструменты' }}</button>
+        <button :class="{active: view === 'gacha'}" :aria-current="view === 'gacha' ? 'page' : undefined" @click="go('gacha')">{{ lang === 'en' ? 'Gacha' : 'Гача' }}</button>
         <button :class="{active: view === 'about'}" :aria-current="view === 'about' ? 'page' : undefined" @click="go('about')">{{ lang === 'en' ? 'About' : 'О SMLT' }}</button>
       </nav>
       <div class="nav-actions">

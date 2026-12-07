@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -244,6 +245,12 @@ func handleSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie("smlt_session"); err == nil {
+		revokeToken(cookie.Value)
+	}
+	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		revokeToken(token)
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "smlt_session",
 		Value:    "",
@@ -409,7 +416,7 @@ func handleAddPlayer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := dbAddPlayer(Player{Country: req.Country, Name: req.Name, Points: req.Points, Demon: req.Demon, GlobalRank: req.GlobalRank, GDLID: req.GDLID}); err != nil {
+	if err := dbAddPlayer(r.Context(), Player{Country: req.Country, Name: req.Name, Points: req.Points, Demon: req.Demon, GlobalRank: req.GlobalRank, GDLID: req.GDLID}); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Игрок уже существует или ошибка БД"})
 		return
@@ -455,7 +462,7 @@ func handleUpdatePlayer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := dbUpdatePlayer(name, Player{Country: req.Country, Name: req.Name, Points: req.Points, Demon: req.Demon, GlobalRank: req.GlobalRank}); err != nil {
+	if err := dbUpdatePlayer(r.Context(), name, Player{Country: req.Country, Name: req.Name, Points: req.Points, Demon: req.Demon, GlobalRank: req.GlobalRank}); err != nil {
 		log.Printf("[PLAYER] UPDATE FAIL %s: %v", name, err)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Ошибка обновления игрока"})
@@ -472,7 +479,7 @@ func handleDeletePlayer(w http.ResponseWriter, r *http.Request) {
 	name, _ = url.PathUnescape(name)
 	name = sanitizeInput(name)
 
-	if err := dbDeletePlayer(name); err != nil {
+	if err := dbDeletePlayer(r.Context(), name); err != nil {
 		log.Printf("[PLAYER] DELETE FAIL %s: %v", name, err)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Ошибка удаления игрока"})
@@ -485,11 +492,14 @@ func handleDeletePlayer(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
-	err := dbPing()
-	status := "ok"
-	if err != nil {
-		status = "db_error"
-	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	status := "ok"
+	if err := dbPing(ctx); err != nil {
+		status = "db_error"
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
 	json.NewEncoder(w).Encode(map[string]interface{}{"status": status})
 }

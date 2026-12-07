@@ -1,7 +1,14 @@
 const $ = id => document.getElementById(id)
 const avatarIds = Array.from({length: 20}, (_, i) => `avatar${i + 1}`)
 const colors = {violet:'#b9a7ff', blue:'#76b9ff', green:'#75d6a2', yellow:'#f3ca68', orange:'#f3a16b', pink:'#f39ac4', cyan:'#6edbd6', red:'#ff8d9b'}
+const chatOrigin = 'https://chat.smlt.lol'
 const query = new URLSearchParams(location.search)
+const roomInvite = new URLSearchParams(location.hash.slice(1)).get('room') || query.get('room')
+const returnToGacha = query.get('return') === 'gacha'
+if (query.has('room') || location.hash) {
+  query.delete('room')
+  history.replaceState({}, '', location.pathname + (query.size ? '?' + query.toString() : ''))
+}
 let profile = {avatar_id: 'avatar1', color_id: 'violet'}
 let account = null
 
@@ -27,11 +34,11 @@ function errorMessage(data, fallback) {
 }
 
 async function request(path, payload) {
-  const response = await fetch(path, {
+  const response = await fetch(chatOrigin + path, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(payload),
-    credentials: 'same-origin',
+    credentials: 'include',
   })
   const data = await response.json().catch(() => ({}))
   if (!response.ok) throw new Error(errorMessage(data, 'Не удалось выполнить запрос.'))
@@ -151,6 +158,8 @@ $('copyRecovery').onclick = async () => {
 
 $('savedRecovery').onclick = () => show('profileEditor')
 
+if (returnToGacha) $('continue').textContent = 'Вернуться в Gacha'
+
 $('continue').onclick = async () => {
   const nickname = $('nickname').value.trim()
   if (nickname.length < 3 || nickname.length > 32) {
@@ -164,12 +173,12 @@ $('continue').onclick = async () => {
     const data = await request('/api/auth/profile', {nickname, avatar_id: profile.avatar_id, color_id: profile.color_id})
     setAccount(data.account)
     localStorage.setItem('maxProfile', JSON.stringify(profile))
-    const destination = new URL('https://chat.smlt.lol/')
+    const destination = new URL(chatOrigin + '/')
     destination.searchParams.set('profile_nickname', profile.nickname)
     destination.searchParams.set('profile_avatar', profile.avatar_id)
     destination.searchParams.set('profile_color', profile.color_id)
-    if (query.get('room')) destination.searchParams.set('room', query.get('room'))
-    location.assign(destination.toString())
+    if (roomInvite) destination.hash = new URLSearchParams({room: roomInvite}).toString()
+    location.assign(returnToGacha ? 'https://smlt.lol/gacha' : destination.toString())
   } catch (error) {
     $('profileError').textContent = error.message
     $('profileError').hidden = false
@@ -204,7 +213,7 @@ async function init() {
   $('registerNickname').value = query.get('profile_nickname') || ''
   $('recoveryNickname').value = query.get('profile_nickname') || ''
   try {
-    const response = await fetch('/api/auth/me', {credentials: 'same-origin', cache: 'no-store'})
+    const response = await fetch(chatOrigin + '/api/auth/me', {credentials: 'include', cache: 'no-store'})
     if (!response.ok) return
     const data = await response.json()
     if (data.authenticated && data.account) {

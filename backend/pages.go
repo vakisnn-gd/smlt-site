@@ -52,6 +52,13 @@ func serveAppPage(w http.ResponseWriter, r *http.Request, frontendDir string) bo
 			meta.title, meta.description = "SMLT Chats", "SMLT community chat rooms."
 			content = `<main class="page"><h1>SMLT Chats</h1><p>Community chat rooms.</p><p><a href="https://chat.smlt.lol/">Open the chat separately</a></p></main>`
 		}
+	case "/gacha":
+		meta = pageMeta{"SMLT — гача", "Случайные уровни Global Demonlist и личная коллекция.", "https://smlt.lol" + requestPath}
+		content = `<main class="page"><h1>Демон-гача</h1><p>Случайные уровни Global Demonlist и личная коллекция.</p></main>`
+		if isEnglish {
+			meta.title, meta.description = "SMLT Gacha", "Random Global Demonlist levels and your personal collection."
+			content = `<main class="page"><h1>Demon Gacha</h1><p>Random Global Demonlist levels and your personal collection.</p></main>`
+		}
 	case "/tools":
 		meta = pageMeta{"SMLT — инструменты", "Инструменты SMLT для сравнения и изучения игроков.", "https://smlt.lol" + requestPath}
 		content = `<main class="page"><h1>Инструменты SMLT</h1><p>Сравнение игроков, случайный игрок, темы и установка приложения.</p></main>`
@@ -319,5 +326,5 @@ func isAppPath(requestPath string) bool {
 			pagePath = "/"
 		}
 	}
-	return pagePath == "/" || pagePath == "/tools" || pagePath == "/events" || pagePath == "/chats" || pagePath == "/about" || strings.HasPrefix(pagePath, "/player/")
+	return pagePath == "/" || pagePath == "/tools" || pagePath == "/events" || pagePath == "/chats" || pagePath == "/about" || pagePath == "/gacha" || strings.HasPrefix(pagePath, "/player/")
 }

@@ -1,7 +1,12 @@
 const $=id=>document.getElementById(id);
-function profileEditorUrl(){const target=new URL('https://max.smlt.lol/');const currentName=(nickname||profile.nickname||'').trim();if(currentName)target.searchParams.set('profile_nickname',currentName);target.searchParams.set('profile_avatar',profile.avatar_id);target.searchParams.set('profile_color',profile.color_id);const targetRoom=room||pendingRoom||new URLSearchParams(location.search).get('room');if(targetRoom)target.searchParams.set('room',targetRoom);return target}
-async function editProfile(){clearTimeout(pollTimer);if(room){try{await fetch('/api/rooms/leave',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room,author_token:authorToken}),keepalive:true})}catch{}}location.assign(profileEditorUrl().toString())}
-function redirectToProfileEditor(){const target=new URL('https://max.smlt.lol/');const targetRoom=new URLSearchParams(location.search).get('room');if(targetRoom)target.searchParams.set('room',targetRoom);$('profileLink').href=target.toString();location.replace(target.toString())}
+function incomingRoom(){return new URLSearchParams(location.hash.slice(1)).get('room')||new URLSearchParams(location.search).get('room')||''}
+function roomFragment(invite){return new URLSearchParams({room:invite}).toString()}
+function profileEditorUrl(){const target=new URL('https://max.smlt.lol/');const currentName=(nickname||profile.nickname||'').trim();if(currentName)target.searchParams.set('profile_nickname',currentName);target.searchParams.set('profile_avatar',profile.avatar_id);target.searchParams.set('profile_color',profile.color_id);const targetRoom=(room&&roomInfo?.invite)||pendingRoom||incomingRoom();if(targetRoom)target.hash=roomFragment(targetRoom);return target}
+function editProfile(){
+  cancelRoomNavigation();
+  location.assign(profileEditorUrl().toString());
+}
+function redirectToProfileEditor(){const target=new URL('https://max.smlt.lol/');const targetRoom=pendingRoom||incomingRoom();if(targetRoom)target.hash=roomFragment(targetRoom);$('profileLink').href=target.toString();location.replace(target.toString())}
 const AVATAR_SET={'avatar1':'/avatars/avatar1.webp?v=1','avatar2':'/avatars/avatar2.webp?v=1','avatar3':'/avatars/avatar3.webp?v=1','avatar4':'/avatars/avatar4.webp?v=1','avatar5':'/avatars/avatar5.webp?v=1','avatar6':'/avatars/avatar6.webp?v=1','avatar7':'/avatars/avatar7.webp?v=1','avatar8':'/avatars/avatar8.webp?v=1','avatar9':'/avatars/avatar9.webp?v=1','avatar10':'/avatars/avatar10.webp?v=1','avatar11':'/avatars/avatar11.webp?v=1','avatar12':'/avatars/avatar12.webp?v=1','avatar13':'/avatars/avatar13.webp?v=1','avatar14':'/avatars/avatar14.webp?v=1','avatar15':'/avatars/avatar15.webp?v=1','avatar16':'/avatars/avatar16.webp?v=1','avatar17':'/avatars/avatar17.webp?v=1','avatar18':'/avatars/avatar18.webp?v=1','avatar19':'/avatars/avatar19.webp?v=1','avatar20':'/avatars/avatar20.webp?v=1','moon':'/avatars/avatar1.webp?v=1','sun':'/avatars/avatar2.webp?v=1','star':'/avatars/avatar3.webp?v=1','fox':'/avatars/avatar4.webp?v=1','cat':'/avatars/avatar5.webp?v=1','dog':'/avatars/avatar6.webp?v=1','frog':'/avatars/avatar7.webp?v=1','owl':'/avatars/avatar8.webp?v=1','ghost':'/avatars/avatar9.webp?v=1','robot':'/avatars/avatar10.webp?v=1','coffee':'/avatars/avatar11.webp?v=1','leaf':'/avatars/avatar12.webp?v=1'};
 const COLOR_SET={violet:'#b9a7ff',blue:'#76b9ff',green:'#75d6a2',yellow:'#f3ca68',orange:'#f3a16b',pink:'#f39ac4',cyan:'#6edbd6',red:'#ff8d9b'};
 let profile=(()=>{try{return JSON.parse(localStorage.getItem('quietProfile')||'{}')}catch{return{}}})();
@@ -26,7 +31,7 @@ let nickname='',room='',last=0,pollTimer=null,roomInfo=null,pendingRoom='',accou
 let unreadByRoom=(()=>{try{return JSON.parse(localStorage.getItem('quietUnreadRooms')||'{}')}catch{return{}}})();
 function saveUnread(){localStorage.setItem('quietUnreadRooms',JSON.stringify(unreadByRoom))}
 function notificationButtonText(){if(!('Notification'in window))return ft('notificationsUnsupported');return Notification.permission==='granted'?ft('notificationsOn'):ft('notificationsOff')}
-function applyIncomingProfile(){const q=new URLSearchParams(location.search);const n=(q.get('profile_nickname')||'').trim();const a=q.get('profile_avatar');const c=q.get('profile_color');if(n&&n.length<=32){profile.nickname=n;if(AVATAR_SET[a])profile.avatar_id=a;if(COLOR_SET[c])profile.color_id=c;localStorage.setItem('quietProfile',JSON.stringify(profile));localStorage.setItem('quietNick',n);localStorage.setItem('quietAuthorToken',profile.authorToken);history.replaceState({},'',location.pathname+(q.get('room')?'?room='+encodeURIComponent(q.get('room')):''));}};
+function applyIncomingProfile(){const q=new URLSearchParams(location.search);const n=(q.get('profile_nickname')||'').trim();const a=q.get('profile_avatar');const c=q.get('profile_color');if(n&&n.length<=32){profile.nickname=n;if(AVATAR_SET[a])profile.avatar_id=a;if(COLOR_SET[c])profile.color_id=c;localStorage.setItem('quietProfile',JSON.stringify(profile));localStorage.setItem('quietNick',n);localStorage.setItem('quietAuthorToken',profile.authorToken);}};
 let authorToken=profile.authorToken;
 const getRooms=()=>{try{return JSON.parse(localStorage.getItem('quietRooms')||'[]')}catch{return[]}};
 const saveRooms=x=>localStorage.setItem('quietRooms',JSON.stringify(x));
@@ -34,7 +39,7 @@ function show(id){document.querySelectorAll('.screen').forEach(x=>x.classList.re
 function toast(t){$('toast').textContent=t;$('toast').classList.add('show');setTimeout(()=>$('toast').classList.remove('show'),2600)}
 function errorText(data,fallback){if(lang==='en'){const m={ROOM_NOT_FOUND:'The room was deleted or not found.',NICK_BUSY:'This nickname is already used in the room.',NOT_JOINED:'Join the room first.'};if(data&&m[data.code])return m[data.code];const text=data&&data.error||'';if(text==='Комната не найдена.')return 'Room not found.';if(text.includes('Слишком много'))return 'Too many requests. Try again later.';if(text==='Комната уже удалена.')return 'The room has already been deleted.';if(text==='Удалить может только создатель.')return 'Only the room owner can delete it.';if(text==='Переименовать может только создатель.')return 'Only the room owner can rename it.';if(text==='Сначала войдите в комнату.')return 'Join the room first.';if(text==='Этот ник уже используется в комнате.')return 'This nickname is already in use in the room.';if(text==='Название не может быть пустым.')return 'The room name cannot be empty.';if(text==='Введите корректный профиль и код комнаты.')return 'Check the profile and room code.';if(text==='Профиль и сообщение заполнены неверно.')return 'Check your profile and message.';if(text==='Запрос с этого сайта запрещён.')return 'This request is not allowed.';if(text==='Войдите в аккаунт.')return 'Sign in to your account.';return fallback}return data&&data.error?data.error:fallback}
 function removeLocal(code){saveRooms(getRooms().filter(x=>x.code!==code))}
-function renderRooms(){const root=$('rooms');root.replaceChildren();const list=getRooms();if(!list.length){const e=document.createElement('div');e.className='empty';e.textContent=tr('empty');root.append(e);return}for(const r of list){const item=document.createElement('div');item.className='chat-item';const bubble=document.createElement('div');bubble.className='bubble';bubble.textContent=(r.name||r.code).slice(0,1).toUpperCase();const info=document.createElement('div');info.style.flex='1';info.style.minWidth='0';const name=document.createElement('div');name.className='chat-name';name.textContent=displayRoomName(r.name)||tr('room');info.append(name);const unread=Number(unreadByRoom[r.code]||0);if(unread){const badge=document.createElement('span');badge.className='unread-badge';badge.textContent=unread;badge.setAttribute('aria-label',`${unread} ${ft('unread').toLowerCase()}`);info.append(badge)}const action=document.createElement('button');action.className='room-action secondary';action.style='font-size:12px;padding:7px';action.textContent=r.owner?tr('ownerDelete'):tr('leave');item.append(bubble,info,action);item.onclick=()=>joinRoom(r.code);action.onclick=ev=>{ev.stopPropagation();r.owner?deleteRoom(r):leaveRoom(r)};root.append(item)}}
+function renderRooms(){const root=$('rooms');root.replaceChildren();const list=getRooms();if(!list.length){const e=document.createElement('div');e.className='empty';e.textContent=tr('empty');root.append(e);return}for(const r of list){const item=document.createElement('div');item.className='chat-item';const bubble=document.createElement('div');bubble.className='bubble';bubble.textContent=(r.name||r.code).slice(0,1).toUpperCase();const info=document.createElement('div');info.style.flex='1';info.style.minWidth='0';const name=document.createElement('div');name.className='chat-name';name.textContent=displayRoomName(r.name)||tr('room');info.append(name);const unread=Number(unreadByRoom[r.code]||0);if(unread){const badge=document.createElement('span');badge.className='unread-badge';badge.textContent=unread;badge.setAttribute('aria-label',`${unread} ${ft('unread').toLowerCase()}`);info.append(badge)}const action=document.createElement('button');action.className='room-action secondary';action.style='font-size:12px;padding:7px';action.textContent=r.owner?tr('ownerDelete'):tr('leave');item.append(bubble,info,action);item.onclick=()=>joinRoom(r.invite||r.code);action.onclick=ev=>{ev.stopPropagation();r.owner?deleteRoom(r):leaveRoom(r)};root.append(item)}}
 async function loadAccount(){
   try{
     const response=await fetch('/api/auth/me',{cache:'no-store'});
@@ -44,7 +49,7 @@ async function loadAccount(){
     await fetch('/api/auth/claim',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({author_token:authorToken})});
     const previous=getRooms();
     for(const saved of previous){
-      await fetch('/api/rooms/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:saved.code,nickname,author_token:authorToken,avatar_id:profile.avatar_id,color_id:profile.color_id})}).catch(()=>{});
+      await fetch('/api/rooms/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:saved.invite||saved.code,nickname,author_token:authorToken,avatar_id:profile.avatar_id,color_id:profile.color_id})}).catch(()=>{});
     }
     const roomsResponse=await fetch('/api/rooms',{cache:'no-store'});
     if(roomsResponse.ok){const roomData=await roomsResponse.json();saveRooms(roomData.rooms||[])}
@@ -62,17 +67,92 @@ async function enableNotifications(){if(!('Notification'in window))return toast(
 function notificationStorageKey(){return 'quietNotificationCursor:'+(profile.registered_nickname||profile.nickname||'guest').toLocaleLowerCase()}
 async function pollNotifications(){if(!accountSession)return;try{let cursor=Number(localStorage.getItem(notificationStorageKey()));if(!Number.isFinite(cursor)){cursor=0}if(localStorage.getItem(notificationStorageKey())===null){const baseline=await fetch('/api/notifications?baseline=1',{cache:'no-store'});if(!baseline.ok)throw Error('Could not initialize notification cursor');const data=await baseline.json();cursor=Number(data.cursor)||0;localStorage.setItem(notificationStorageKey(),String(cursor))}const response=await fetch('/api/notifications?after='+cursor,{cache:'no-store'});if(response.ok){const data=await response.json();const notices=data.notifications||[];let toastNotice=null;let systemCount=0;for(const item of notices){const activeRoom=room===item.room&&document.visibilityState==='visible';if(!activeRoom){unreadByRoom[item.room]=(Number(unreadByRoom[item.room])||0)+1;if(!toastNotice)toastNotice=item}if(document.visibilityState==='hidden'&&Notification.permission==='granted'&&systemCount<3){const notice=new Notification(ft('notificationTitle'),{body:`${item.nickname}: ${item.body}`,icon:'/smlt-max-fixed.png',tag:'room-'+item.room});notice.onclick=()=>{window.focus();joinRoom(item.room)};systemCount++}}if(notices.length){saveUnread();renderRooms();updateNotificationUI();if(document.visibilityState==='visible'&&toastNotice)toast(`${ft('messageFrom')} ${toastNotice.nickname} · ${displayRoomName(toastNotice.room_name)}`)}notificationCursor=Number(data.cursor)||cursor;localStorage.setItem(notificationStorageKey(),String(notificationCursor))}}catch{}clearTimeout(notificationTimer);notificationTimer=setTimeout(pollNotifications,10000)}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&accountSession){if(room&&unreadByRoom[room]){delete unreadByRoom[room];saveUnread();renderRooms();updateNotificationUI()}clearTimeout(notificationTimer);pollNotifications()}});
-async function joinRoom(code){code=(code||'').trim();if(!code)return toast(tr('roomRequired'));const res=await fetch('/api/rooms/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:code,nickname,author_token:authorToken,avatar_id:profile.avatar_id,color_id:profile.color_id})});const data=await res.json();if(!res.ok)return toast(errorText(data,tr('joinError')));$('roomCode').value='';const r={code,name:data.room.name,owner:!!data.room.owner};const list=getRooms().filter(x=>x.code!==code);list.unshift(r);saveRooms(list);openRoom(r)}
+let joiningRoom;
+function cancelRoomNavigation(){
+  joiningRoom=undefined;
+  cancelRoomPoll();
+}
+async function joinRoom(code){
+  code=(code||'').trim();
+  if(!code)return toast(tr('roomRequired'));
+  const attempt=Symbol();
+  joiningRoom=attempt;
+  try{
+    const res=await fetch('/api/rooms/join',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({room:code,nickname,author_token:authorToken,avatar_id:profile.avatar_id,color_id:profile.color_id})
+    });
+    const data=await res.json();
+    if(joiningRoom!==attempt)return;
+    if(!res.ok)return toast(errorText(data,tr('joinError')));
+    $('roomCode').value='';
+    const r={code:data.room.code,name:data.room.name,owner:!!data.room.owner,invite:data.room.invite};
+    const list=getRooms().filter(x=>x.code!==r.code);
+    list.unshift(r);
+    saveRooms(list);
+    openRoom(r);
+  }catch(error){
+    if(joiningRoom===attempt)toast(tr('joinError'));
+  }finally{
+    if(joiningRoom===attempt)joiningRoom=undefined;
+  }
+}
 async function leaveRoom(r){if(!confirm(tr('leaveAsk')))return;await fetch('/api/rooms/leave',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:r.code,author_token:authorToken})});removeLocal(r.code);renderRooms()}
-async function deleteRoom(r){if(!confirm(tr('deleteAsk')))return;const res=await fetch('/api/rooms/'+encodeURIComponent(r.code),{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({author_token:authorToken})});const data=await res.json();if(!res.ok)return toast(errorText(data,tr('deleteError')));removeLocal(r.code);if(room===r.code){clearTimeout(pollTimer);room='';show('menu')}renderRooms();toast(tr('deleted'))}
+async function deleteRoom(r){if(!confirm(tr('deleteAsk')))return;const res=await fetch('/api/rooms',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:r.code,author_token:authorToken})});const data=await res.json();if(!res.ok)return toast(errorText(data,tr('deleteError')));removeLocal(r.code);if(room===r.code){cancelRoomNavigation();room='';show('menu')}renderRooms();toast(tr('deleted'))}
 function enterMenu(){nickname=(profile.nickname||localStorage.getItem('quietNick')||'').trim();if(!nickname)return redirectToProfileEditor();saveProfile();$('friendsPanel').hidden=!accountSession;applyLang();renderRooms();show('menu');if(pendingRoom){const r=pendingRoom;pendingRoom='';joinRoom(r)}}
-function openRoom(r){room=r.code;roomInfo=r;last=0;delete unreadByRoom[r.code];saveUnread();updateNotificationUI();$('chatTitle').textContent=displayRoomName(r.name)||tr('room');$('chatCode').textContent=tr('roomCodeLabel')+r.code;$('messages').replaceChildren();renderedIds.clear();show('chat');clearTimeout(pollTimer);poll()}
-function handleRoomGone(){clearTimeout(pollTimer);removeLocal(room);const gone=room;room='';show('menu');renderRooms();toast(tr('roomDeleted'))}
+function openRoom(r){cancelRoomPoll();room=r.code;roomInfo=r;last=0;delete unreadByRoom[r.code];saveUnread();updateNotificationUI();$('chatTitle').textContent=displayRoomName(r.name)||tr('room');$('chatCode').textContent=tr('roomCodeLabel')+(r.invite||r.code);$('messages').replaceChildren();renderedIds.clear();show('chat');poll()}
+function handleRoomGone(){cancelRoomPoll();removeLocal(room);room='';show('menu');renderRooms();toast(tr('roomDeleted'))}
 const renderedIds=new Set();
 function showUserProfile(user,isMine=false){const avatar=AVATAR_SET[user.avatar_id]||AVATAR_SET.moon;const color=COLOR_SET[user.color_id]||COLOR_SET.violet;$('profileAvatar').src=avatar;$('profileName').textContent=user.nickname||tr('player');$('profileName').style.color=color;$('profileColor').style.background=color;$('profileCaption').textContent=isMine?tr('myProfileLabel'):tr('profileLabel');const registeredName=user.registered_nickname||'';$('registrationNicknameValue').textContent=registeredName;$('registrationNickname').parentElement.hidden=!registeredName;const alreadyFriend=(friendsData?.friends||[]).some(friend=>nick_key_js(friend.nickname)===nick_key_js(user.nickname));const alreadyRequested=(friendsData?.outgoing||[]).some(request=>nick_key_js(request.nickname)===nick_key_js(user.nickname));$('profileAddFriend').hidden=!accountSession||isMine||!registeredName||alreadyFriend||alreadyRequested;$('profileAddFriend').dataset.nickname=user.nickname||'';$('profileDialog').showModal()}
 function appendMessage(m){const key=String(m.id);if(renderedIds.has(key))return;renderedIds.add(key);const e=document.createElement('div');e.className='msg';e.dataset.messageId=key;const meta=document.createElement('div');meta.className='meta';const who=document.createElement('button');who.type='button';who.className='profile-trigger';who.setAttribute('aria-label',(lang==='en'?'View profile: ':'Профиль пользователя: ')+(m.nickname||''));const avatar=document.createElement('img');avatar.src=AVATAR_SET[m.avatar_id]||AVATAR_SET.moon;avatar.alt='';avatar.className='message-avatar';const name=document.createElement('span');name.textContent=m.nickname||tr('player');name.style.color=COLOR_SET[m.color_id]||COLOR_SET.violet;who.append(avatar,name);who.onclick=()=>showUserProfile(m);const when=document.createElement('span');when.textContent=' · '+m.created_at;meta.append(who,when);const body=document.createElement('div');body.textContent=m.body;e.append(meta,body);if(m.mine){const del=document.createElement('button');del.className='delete-msg secondary';del.style='font-size:12px;padding:4px 7px;margin-top:6px';del.textContent=tr('delete');del.onclick=()=>deleteMessage(m.id,e);e.append(del)}$('messages').append(e)}
-async function poll(){if(!room)return;try{const res=await fetch('/api/messages?room='+encodeURIComponent(room)+'&after='+last,{headers:{'X-Author-Token':authorToken}});const data=await res.json();if(res.status===404&&data.code==='ROOM_NOT_FOUND')return handleRoomGone();if(!res.ok){if(res.status===403&&data.code==='NOT_JOINED')return joinRoom(room);throw Error(errorText(data,tr('sendError')))}const pane=$('messages');const nearBottom=pane.scrollHeight-pane.scrollTop-pane.clientHeight<80;roomInfo=data.room;$('chatTitle').textContent=displayRoomName(data.room.name);$('rename').style.display=data.room.owner?'inline-block':'none';saveRooms(getRooms().map(x=>x.code===room?({...x,name:data.room.name,owner:data.room.owner}):x));for(const m of data.messages||[]){appendMessage(m);last=Math.max(last,m.id)}if(nearBottom)pane.scrollTop=pane.scrollHeight}catch(e){}pollTimer=setTimeout(poll,2200)}
+let roomPollController;
+function cancelRoomPoll(){
+  clearTimeout(pollTimer);
+  roomPollController?.abort();
+  roomPollController=undefined;
+}
+async function poll(){
+  if(!room||roomPollController)return;
+  clearTimeout(pollTimer);
+  const requestedRoom=room;
+  const controller=new AbortController();
+  roomPollController=controller;
+  try{
+    const res=await fetch('/api/messages?after='+last,{
+      headers:{'X-Room-Code':requestedRoom,'X-Author-Token':authorToken},
+      signal:controller.signal
+    });
+    const data=await res.json();
+    if(controller.signal.aborted||room!==requestedRoom)return;
+    if(res.status===404&&data.code==='ROOM_NOT_FOUND')return handleRoomGone();
+    if(!res.ok){
+      if(res.status===403&&data.code==='NOT_JOINED'){
+        if(!joiningRoom)return joinRoom(roomInfo?.invite||requestedRoom);
+        return;
+      }
+      throw Error(errorText(data,tr('sendError')));
+    }
+    const pane=$('messages');
+    const nearBottom=pane.scrollHeight-pane.scrollTop-pane.clientHeight<80;
+    roomInfo=data.room;
+    $('chatTitle').textContent=displayRoomName(data.room.name);
+    $('rename').style.display=data.room.owner?'inline-block':'none';
+    saveRooms(getRooms().map(x=>x.code===requestedRoom?({...x,name:data.room.name,owner:data.room.owner,invite:data.room.invite}):x));
+    for(const message of data.messages||[]){
+      appendMessage(message);
+      last=Math.max(last,message.id);
+    }
+    if(nearBottom)pane.scrollTop=pane.scrollHeight;
+  }catch(error){
+    // The next poll retries temporary network failures.
+  }finally{
+    if(roomPollController===controller){
+      roomPollController=undefined;
+      if(room===requestedRoom)pollTimer=setTimeout(poll,2200);
+    }
+  }
+}
 async function deleteMessage(id,el){if(!confirm(tr('msgDeleteAsk')))return;const res=await fetch('/api/messages/'+id,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({room,author_token:authorToken})});if(res.ok)el.remove();else toast(tr('deleteMessageError'))}
-async function renameRoom(){if(!roomInfo||!roomInfo.owner)return;const name=prompt(tr('renamePrompt'),displayRoomName(roomInfo.name)||tr('newRoomName'));if(name===null)return;const res=await fetch('/api/rooms/'+encodeURIComponent(room),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,author_token:authorToken})});const data=await res.json();if(!res.ok)return toast(errorText(data,tr('renameError')));roomInfo.name=data.name;$('chatTitle').textContent=displayRoomName(data.name);const list=getRooms().map(x=>x.code===room?({...x,name:data.name}):x);saveRooms(list);toast(tr('renamed'))}
-$('addRoom').onclick=()=>joinRoom($('roomCode').value);$('roomCode').onkeydown=e=>{if(e.key==='Enter')joinRoom($('roomCode').value)};$('newRoom').onclick=async()=>{const res=await fetch('/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({author_token:authorToken})});const data=await res.json();if(!res.ok)return toast(errorText(data,lang==='en'?'Could not create the room.':'Не удалось создать комнату.'));const r={code:data.code,name:data.name,owner:true};const list=getRooms();list.unshift(r);saveRooms(list);await joinRoom(r.code)};$('back').onclick=()=>{clearTimeout(pollTimer);if(room)fetch('/api/rooms/leave',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room,author_token:authorToken})});room='';show('menu');renderRooms()};$('changeNick').onclick=editProfile;$('editProfileRoom').onclick=editProfile;$('rename').onclick=renameRoom;$('copy').onclick=async()=>{await navigator.clipboard.writeText(location.origin+location.pathname+'?room='+encodeURIComponent(room));toast(tr('copied'))};$('send').onclick=async()=>{const body=$('body').value.trim();if(!body)return;$('send').disabled=true;try{const res=await fetch('/api/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room,nickname,body,author_token:authorToken,avatar_id:profile.avatar_id,color_id:profile.color_id})});const data=await res.json();if(!res.ok)toast(errorText(data,tr('sendError')));else{$('body').value='';await poll()}}finally{$('send').disabled=false}};$('body').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('send').click()}};
-async function boot(){applyIncomingProfile();applyLang();pendingRoom=new URLSearchParams(location.search).get('room')||'';nickname=profile.nickname||localStorage.getItem('quietNick')||'';const loggedIn=await loadAccount();if(loggedIn){await loadFriends();pollNotifications()}if(nickname){enterMenu();document.body.classList.remove('booting')}else redirectToProfileEditor()}$('myProfile').onclick=()=>showUserProfile(profile,true);$('sendFriendRequest').onclick=()=>sendFriendRequest();$('profileAddFriend').onclick=()=>sendFriendRequest($('profileAddFriend').dataset.nickname);$('notificationsButton').onclick=enableNotifications;$('closeProfile').onclick=()=>$('profileDialog').close();$('profileDialog').addEventListener('click',event=>{if(event.target===$('profileDialog'))$('profileDialog').close()});boot()
+async function renameRoom(){if(!roomInfo||!roomInfo.owner)return;const name=prompt(tr('renamePrompt'),displayRoomName(roomInfo.name)||tr('newRoomName'));if(name===null)return;const res=await fetch('/api/rooms',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({room,name,author_token:authorToken})});const data=await res.json();if(!res.ok)return toast(errorText(data,tr('renameError')));roomInfo.name=data.name;$('chatTitle').textContent=displayRoomName(data.name);const list=getRooms().map(x=>x.code===room?({...x,name:data.name}):x);saveRooms(list);toast(tr('renamed'))}
+$('addRoom').onclick=()=>joinRoom($('roomCode').value);$('roomCode').onkeydown=e=>{if(e.key==='Enter')joinRoom($('roomCode').value)};$('newRoom').onclick=async()=>{const res=await fetch('/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({author_token:authorToken})});const data=await res.json();if(!res.ok)return toast(errorText(data,lang==='en'?'Could not create the room.':'Не удалось создать комнату.'));const r={code:data.code,name:data.name,owner:true,invite:data.invite};const list=getRooms();list.unshift(r);saveRooms(list);await joinRoom(r.invite||r.code)};$('back').onclick=()=>{cancelRoomNavigation();room='';show('menu');renderRooms()};$('changeNick').onclick=editProfile;$('editProfileRoom').onclick=editProfile;$('rename').onclick=renameRoom;$('copy').onclick=async()=>{if(!roomInfo?.invite)return;await navigator.clipboard.writeText(location.origin+location.pathname+'#'+roomFragment(roomInfo.invite));toast(tr('copied'))};$('send').onclick=async()=>{const body=$('body').value.trim();if(!body)return;$('send').disabled=true;try{const res=await fetch('/api/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room,nickname,body,author_token:authorToken,avatar_id:profile.avatar_id,color_id:profile.color_id})});const data=await res.json();if(!res.ok)toast(errorText(data,tr('sendError')));else{$('body').value='';await poll()}}finally{$('send').disabled=false}};$('body').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('send').click()}};
+async function boot(){pendingRoom=incomingRoom();applyIncomingProfile();if(location.search||location.hash)history.replaceState({},'',location.pathname);applyLang();nickname=profile.nickname||localStorage.getItem('quietNick')||'';const loggedIn=await loadAccount();if(loggedIn){await loadFriends();pollNotifications()}if(nickname){enterMenu();document.body.classList.remove('booting')}else redirectToProfileEditor()}$('myProfile').onclick=()=>showUserProfile(profile,true);$('sendFriendRequest').onclick=()=>sendFriendRequest();$('profileAddFriend').onclick=()=>sendFriendRequest($('profileAddFriend').dataset.nickname);$('notificationsButton').onclick=enableNotifications;$('closeProfile').onclick=()=>$('profileDialog').close();$('profileDialog').addEventListener('click',event=>{if(event.target===$('profileDialog'))$('profileDialog').close()});boot()

@@ -179,7 +179,14 @@ func dbApplyStandingUpdates(updates []standingUpdate) (int, error) {
 	if len(updates) == 0 {
 		return 0, nil
 	}
-	before, err := dbGetPlayers()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tx, err := beginRankingChange(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	before, err := getPlayersTx(tx)
 	if err != nil {
 		return 0, err
 	}
@@ -187,12 +194,6 @@ func dbApplyStandingUpdates(updates []standingUpdate) (int, error) {
 	for _, player := range before {
 		byID[player.ID] = player
 	}
-
-	tx, err := db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
 
 	changedIDs := make([]int, 0)
 	changed := 0
@@ -221,9 +222,7 @@ func dbApplyStandingUpdates(updates []standingUpdate) (int, error) {
 		}
 	}
 
-	if _, err := tx.Exec(`WITH ranked AS (
-		SELECT id, ROW_NUMBER() OVER (ORDER BY points DESC, name ASC) AS rn FROM players
-	) UPDATE players SET rank_order = ranked.rn FROM ranked WHERE players.id = ranked.id`); err != nil {
+	if err := refreshRanks(tx); err != nil {
 		return 0, err
 	}
 

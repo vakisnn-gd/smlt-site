@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 	"sync"
 	"time"
 
@@ -70,24 +69,33 @@ func generateToken() (string, error) {
 	return signed, nil
 }
 
-func validateToken(tokenString string) bool {
-	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
+func verifiedTokenID(tokenString string) string {
+	token, err := jwt.Parse(tokenString, func(_ *jwt.Token) (interface{}, error) {
 		return jwtSecret, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
 	if err != nil || !token.Valid {
-		return false
+		return ""
 	}
 
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
-		return false
+		return ""
 	}
 	jti, _ := claims["jti"].(string)
-	if jti == "" || !tokenIsKnown(jti) {
-		return false
+	return jti
+}
+
+func validateToken(tokenString string) bool {
+	jti := verifiedTokenID(tokenString)
+	return jti != "" && tokenIsKnown(jti)
+}
+
+func revokeToken(tokenString string) {
+	jti := verifiedTokenID(tokenString)
+	if jti == "" {
+		return
 	}
-	return true
+	tokenMu.Lock()
+	delete(issuedTokens, jti)
+	tokenMu.Unlock()
 }

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from './api'
 import { setRoughFlags } from './data'
@@ -9,6 +9,7 @@ import ToolsView from './components/ToolsView.vue'
 import EventsView from './components/EventsView.vue'
 import ChatsView from './components/ChatsView.vue'
 import AboutView from './components/AboutView.vue'
+import GachaView from './components/GachaView.vue'
 import LoginModal from './components/LoginModal.vue'
 import PlayerModal from './components/PlayerModal.vue'
 
@@ -19,7 +20,7 @@ const changesHasMore = ref(false)
 const loadingMoreChanges = ref(false)
 const changesPageSize = 20
 const events = ref([])
-const loading = ref(true)
+const loading = ref(false)
 const error = ref('')
 const lang = ref(location.pathname === '/en' || location.pathname.startsWith('/en/') ? 'en' : 'ru')
 const roughMode = ref(localStorage.getItem('smlt-style') === 'rough')
@@ -34,7 +35,8 @@ const showPlayerModal = ref(false)
 const notice = ref('')
 const showEasterEgg = ref(false)
 const showArchiveNotice = ref(localStorage.getItem('smlt-archive-notice-seen') !== '1')
-const archiveNoticeClose = ref(null)
+const archiveNoticeDialog = ref(null)
+const mainContent = ref(null)
 const route = useRoute()
 const router = useRouter()
 const loaded = ref({leaderboard: false, events: false})
@@ -52,9 +54,12 @@ function applyStyle() {
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', themeMode.value === 'light' ? '#f3f6fa' : '#0b0d10')
 }
 
-function dismissArchiveNotice() {
+async function dismissArchiveNotice() {
+  archiveNoticeDialog.value?.close()
   showArchiveNotice.value = false
   localStorage.setItem('smlt-archive-notice-seen', '1')
+  await nextTick()
+  mainContent.value?.focus({preventScroll: true})
 }
 
 applyStyle()
@@ -83,6 +88,7 @@ async function installApp() {
 function updatePageMeta() {
   const titles = {
     leaderboard: lang.value === 'en' ? 'SMLT Leaderboard' : 'SMLT — рейтинг',
+    gacha: lang.value === 'en' ? 'SMLT Gacha' : 'SMLT — гача',
     events: lang.value === 'en' ? 'SMLT Events' : 'SMLT — ивенты',
     chats: lang.value === 'en' ? 'SMLT Chats' : 'SMLT — чаты',
     tools: lang.value === 'en' ? 'SMLT Tools' : 'SMLT — инструменты',
@@ -90,6 +96,7 @@ function updatePageMeta() {
   }
   const descriptions = {
     leaderboard: lang.value === 'en' ? 'SMLT community leaderboard and player achievements.' : 'Рейтинг и достижения игроков сообщества SMLT.',
+    gacha: lang.value === 'en' ? 'Random Global Demonlist levels and your personal collection.' : 'Случайные уровни Global Demonlist и личная коллекция.',
     events: lang.value === 'en' ? 'SMLT events and collaborations.' : 'Ивенты и коллабы сообщества SMLT.',
     chats: lang.value === 'en' ? 'SMLT community chat rooms.' : 'Комнаты чата сообщества SMLT.',
     tools: lang.value === 'en' ? 'SMLT tools for comparing and exploring players.' : 'Инструменты SMLT для сравнения и изучения игроков.',
@@ -127,33 +134,42 @@ function toggleLanguage() {
   router.push({name: routeName(target, next), params: playerId.value ? {id: playerId.value} : {}})
 }
 
+let leaderboardRequest = 0
+
 async function loadLeaderboard(force = false) {
-  if (loaded.value.leaderboard && !force) return
+  if (!force && (loaded.value.leaderboard || loading.value)) return
+  const request = ++leaderboardRequest
   loading.value = true
   error.value = ''
+  changesHasMore.value = false
+
+  // Activity is optional and must not delay the ranking.
+  api.changes(0).then(result => {
+    if (request !== leaderboardRequest) return
+    changes.value = result.changes || []
+    changesOffset.value = changes.value.length
+    changesHasMore.value = result.hasMore === true
+  }).catch(() => {})
+
   try {
-    const results = await Promise.allSettled([api.players(), api.changes(0)])
-    if (results[0].status === 'rejected') throw results[0].reason
-    players.value = results[0].value.players || []
-    if (results[1].status === 'fulfilled') {
-      changes.value = results[1].value.changes || []
-      changesOffset.value = changes.value.length
-      changesHasMore.value = results[1].value.hasMore === true
-    }
+    const result = await api.players()
+    if (request !== leaderboardRequest) return
+    players.value = result.players || []
     loaded.value.leaderboard = true
   } catch (err) {
-    error.value = err.message
+    if (request === leaderboardRequest) error.value = err.message
   } finally {
-    loading.value = false
+    if (request === leaderboardRequest) loading.value = false
   }
 }
-
 
 async function loadMoreChanges() {
   if (loadingMoreChanges.value || !changesHasMore.value) return
   loadingMoreChanges.value = true
+  const request = leaderboardRequest
   try {
     const result = await api.changes(changesOffset.value)
+    if (request !== leaderboardRequest) return
     const page = result.changes || []
     const known = new Set(changes.value.map(change => (change.eventType || 'rank') + '-' + change.id))
     changes.value = [...changes.value, ...page.filter(change => !known.has((change.eventType || 'rank') + '-' + change.id))]
@@ -238,8 +254,12 @@ async function savedPlayer() {
 }
 
 async function logout() {
-  try { await api.logout() } catch {}
-  isAdmin.value = false
+  try {
+    await api.logout()
+    isAdmin.value = false
+  } catch {
+    notice.value = lang.value === 'en' ? 'Could not sign out. Please try again.' : 'Не удалось выйти. Попробуйте ещё раз.'
+  }
 }
 
 async function reloadEvents() {
@@ -249,7 +269,7 @@ async function reloadEvents() {
 }
 
 onMounted(() => {
-  archiveNoticeClose.value?.focus()
+  archiveNoticeDialog.value?.showModal()
   lang.value = route.meta.lang || 'ru'
   applyStyle()
   document.documentElement.lang = lang.value
@@ -280,21 +300,20 @@ watch(players, updatePageMeta)
 <template>
   <div class="app-shell">
     <a v-if="!showArchiveNotice" class="skip-link" href="#main-content">{{ lang === 'en' ? 'Skip to content' : 'Перейти к содержимому' }}</a>
-    <div v-if="showArchiveNotice" class="archive-notice-backdrop">
-      <section class="modal archive-notice" role="dialog" aria-modal="true" aria-labelledby="archive-notice-title" :aria-describedby="lang === 'en' ? 'archive-notice-message-en' : 'archive-notice-message-ru'" @keydown.esc="dismissArchiveNotice" tabindex="-1">
-        <button ref="archiveNoticeClose" class="modal-close" :aria-label="lang === 'en' ? 'Close archive notice' : 'Закрыть уведомление'" @click="dismissArchiveNotice">×</button>
-        <p class="eyebrow">{{ lang === 'en' ? 'COMMUNITY ARCHIVE' : 'АРХИВ СООБЩЕСТВА' }}</p>
-        <h2 id="archive-notice-title">{{ lang === 'en' ? 'SMLT is no longer active' : 'SMLT больше нет' }}</h2>
-        <p v-if="lang === 'en'" id="archive-notice-message-en" class="archive-notice-message">The site has been archived.</p>
-        <p v-else id="archive-notice-message-ru" class="archive-notice-message">Сайт находится в архиве.</p>
-        <button class="primary-button archive-notice-button" @click="dismissArchiveNotice">{{ lang === 'en' ? 'View the archive' : 'Открыть архив' }}</button>
-      </section>
-    </div>
+    <dialog v-if="showArchiveNotice" ref="archiveNoticeDialog" class="modal archive-notice" aria-labelledby="archive-notice-title" :aria-describedby="lang === 'en' ? 'archive-notice-message-en' : 'archive-notice-message-ru'" @cancel.prevent="dismissArchiveNotice">
+      <button autofocus class="modal-close" :aria-label="lang === 'en' ? 'Close archive notice' : 'Закрыть уведомление'" @click="dismissArchiveNotice">×</button>
+      <p class="eyebrow">{{ lang === 'en' ? 'COMMUNITY ARCHIVE' : 'АРХИВ СООБЩЕСТВА' }}</p>
+      <h2 id="archive-notice-title">{{ lang === 'en' ? 'SMLT is no longer active' : 'SMLT больше нет' }}</h2>
+      <p v-if="lang === 'en'" id="archive-notice-message-en" class="archive-notice-message">The site has been archived.</p>
+      <p v-else id="archive-notice-message-ru" class="archive-notice-message">Сайт находится в архиве.</p>
+      <button class="primary-button archive-notice-button" @click="dismissArchiveNotice">{{ lang === 'en' ? 'View the archive' : 'Открыть архив' }}</button>
+    </dialog>
     <AppHeader :view="view" :lang="lang" :is-admin="isAdmin" :rough-mode="roughMode" @navigate="navigate" @language="toggleLanguage" @easter-egg="showEasterEgg = true" @login="showLogin = true" @add="openAdd" @logout="logout" />
-    <main id="main-content" tabindex="-1">
+    <main id="main-content" ref="mainContent" tabindex="-1">
       <LeaderboardView v-if="view === 'leaderboard'" :players="players" :changes="changes" :has-more-changes="changesHasMore" :loading-more-changes="loadingMoreChanges" :loading="loading" :error="error" :lang="lang" :is-admin="isAdmin" :player-id="playerId" @edit="openEdit" @delete="removePlayer" @delete-change="removeChange" @load-more-changes="loadMoreChanges" @retry="loadLeaderboard(true)" @open-player="id => router.push({name: routeName('player'), params: {id}})" @close-player="router.push({name: routeName('leaderboard')})" />
       <EventsView v-else-if="view === 'events'" :lang="lang" :events="events" :is-admin="isAdmin" @changed="reloadEvents" />
       <ChatsView v-else-if="view === 'chats'" :lang="lang" />
+      <GachaView v-else-if="view === 'gacha'" :lang="lang" />
       <ToolsView v-else-if="view === 'tools'" :players="players" :lang="lang" :theme-mode="themeMode" :rough-mode="roughMode" :can-install="canInstall" @theme="toggleTheme" @style="toggleStyle" @install="installApp" @open-player="id => router.push({name: routeName('player'), params: {id}})" />
       <AboutView v-else :lang="lang" :is-admin="isAdmin" @leaderboard="navigate('leaderboard')" @events="navigate('events')" @login="showLogin = true" @logout="logout" />
     </main>

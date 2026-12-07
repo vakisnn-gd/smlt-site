@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import sqlite3
 import tempfile
@@ -78,7 +79,7 @@ class FriendsAndNotificationsApiTests(unittest.TestCase):
         with server.db_connection() as con:
             for account_id, nickname in ((1, "FirstUser"), (2, "SecondUser")):
                 identity = server.token_hash(f"identity-{account_id}")
-                session = f"session-{account_id}-" + secrets.token_urlsafe(32)
+                session = server.new_session_token()
                 self.sessions[account_id] = session
                 con.execute("""INSERT INTO accounts
                     (id,nickname,registered_nickname,nickname_key,password_salt,password_hash,
@@ -109,7 +110,7 @@ class FriendsAndNotificationsApiTests(unittest.TestCase):
     def call(self, path, account_id=None, method="GET", payload=None):
         headers = {"Origin": "https://chat.smlt.lol"}
         if account_id:
-            headers["Cookie"] = f"messenger_session={self.sessions[account_id]}"
+            headers["Cookie"] = f"{server.SESSION_COOKIE}={self.sessions[account_id]}"
         data = json.dumps(payload).encode() if payload is not None else None
         if data is not None:
             headers["Content-Type"] = "application/json"
@@ -165,3 +166,108 @@ class FriendsAndNotificationsApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GachaPacksApiTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory(prefix="messenger-gacha-test-")
+        self.original_db = server.DB
+        self.original_data_dir = server.DATA_DIR
+        self.original_key = server.KEY
+        self.original_fetch_levels = server.fetch_gacha_levels
+        self.original_protocol = server.Handler.protocol_version
+        server.DATA_DIR = Path(self.tempdir.name)
+        server.DB = server.DATA_DIR / "messages.sqlite3"
+        server.KEY = secrets.token_bytes(32)
+        server.Handler.protocol_version = "HTTP/1.1"
+        server.fetch_gacha_levels = lambda: [
+            {"id": level_id, "name": f"Level {level_id}", "placement": level_id,
+             "points": "", "holder": "Tester", "verification_url": "", "ingame_id": 0}
+            for level_id in range(1, 8)
+        ]
+        server.db_init()
+        self.session = server.new_session_token()
+        with server.db_connection() as con:
+            identity = server.token_hash("gacha-test-account")
+            con.execute("""INSERT INTO accounts
+                (id,nickname,registered_nickname,nickname_key,password_salt,password_hash,
+                 recovery_salt,recovery_hash,token_hash,avatar_id,color_id,created_at)
+                VALUES(1,'GachaUser','GachaUser','gachauser',x'00',x'00',x'00',x'00',?, 'avatar1','violet',1)""",
+                (identity,))
+            con.execute("INSERT INTO account_sessions(token_hash,account_id,expires_at,created_at) VALUES(?,?,?,?)",
+                (server.token_hash(self.session), 1, server.now_ts() + 3600, server.now_ts()))
+        self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.httpd.server_port
+        self.headers = {
+            "Host": "chat.smlt.lol",
+            "Origin": "https://smlt.lol",
+            "Cookie": f"{server.SESSION_COOKIE}={self.session}",
+            "Content-Type": "application/json",
+        }
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+        server.DB = self.original_db
+        server.DATA_DIR = self.original_data_dir
+        server.KEY = self.original_key
+        server.fetch_gacha_levels = self.original_fetch_levels
+        server.Handler.protocol_version = self.original_protocol
+        self.tempdir.cleanup()
+
+    def call(self, method, path, body=None, authenticated=True, extra_headers=None):
+        headers = dict(self.headers if authenticated else {"Host": "chat.smlt.lol", "Origin": "https://smlt.lol"})
+        if extra_headers:
+            headers.update(extra_headers)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        result = json.loads(response.read())
+        conn.close()
+        return response.status, result
+
+    def test_state_initial_pack_is_saved_and_not_regenerated_on_refresh(self):
+        status, first = self.call("GET", "/api/gacha/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(first["bank"]["packs"], 1)
+        status, second = self.call("GET", "/api/gacha/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(second["bank"]["packs"], 1)
+        with server.db_connection() as con:
+            row = con.execute("SELECT packs,next_pack_at FROM gacha_pack_bank WHERE account_id=1").fetchone()
+        self.assertEqual(row[0], 1)
+        self.assertEqual(row[1], first["bank"]["next_pack_at"])
+
+    def test_open_consumes_body_and_keeps_http_connection_synchronized(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", "/api/gacha/open", body="{}", headers=self.headers)
+        opened = conn.getresponse()
+        opened_payload = json.loads(opened.read())
+        self.assertEqual(opened.status, 201)
+        self.assertEqual(len(opened_payload["pack"]), server.GACHA_CARDS_PER_PACK)
+        conn.request("GET", "/api/gacha/state", headers=self.headers)
+        state = conn.getresponse()
+        state_payload = json.loads(state.read())
+        self.assertEqual(state.status, 200)
+        self.assertEqual(state_payload["bank"]["packs"], 0)
+        self.assertEqual(state_payload["total_cards"], server.GACHA_CARDS_PER_PACK)
+        conn.close()
+
+    def test_unauthenticated_open_does_not_fetch_catalog(self):
+        fetch_calls = []
+        original = server.fetch_gacha_levels
+        server.fetch_gacha_levels = lambda: fetch_calls.append(True) or []
+        try:
+            status, _ = self.call("POST", "/api/gacha/open", body="{}", authenticated=False)
+        finally:
+            server.fetch_gacha_levels = original
+        self.assertEqual(status, 401)
+        self.assertEqual(fetch_calls, [])
+
+    def test_pack_bank_accrual_caps_at_ten(self):
+        self.assertEqual(server.reconcile_gacha_bank(2, 1000, 2200), (5, 2800))
+        self.assertEqual(server.reconcile_gacha_bank(9, 1000, 1600), (10, 0))
+        self.assertEqual(server.reconcile_gacha_bank(10, 1000, 1600), (10, 0))

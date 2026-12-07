@@ -322,49 +322,96 @@ func dbReleaseDiscordNotification(key string) {
 	}
 }
 
-// refreshRanks recomputes rank_order from the points ordering so the exposed
-// rank field stays meaningful after every mutation.
-func refreshRanks() {
-	db.Exec(`WITH ranked AS (
-		SELECT id, ROW_NUMBER() OVER (ORDER BY points DESC, name ASC) AS rn FROM players
-	) UPDATE players SET rank_order = ranked.rn FROM ranked WHERE players.id = ranked.id`)
+func beginRankingChange(ctx context.Context) (*sql.Tx, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Serialize ranking changes before reading or writing the standings.
+	if _, err := tx.Exec("LOCK TABLE players IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
 }
 
-func dbAddPlayer(p Player) error {
-	err := db.QueryRow(
+func refreshRanks(tx *sql.Tx) error {
+	_, err := tx.Exec(`WITH ranked AS (
+		SELECT id, ROW_NUMBER() OVER (ORDER BY points DESC, name ASC) AS rn FROM players
+	) UPDATE players SET rank_order = ranked.rn FROM ranked WHERE players.id = ranked.id`)
+	return err
+}
+
+func dbAddPlayer(ctx context.Context, p Player) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tx, err := beginRankingChange(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRow(
 		"INSERT INTO players (rank_order, country, name, points, demon, global_rank, demonlist_id) VALUES (0, $1, $2, $3, $4, $5, NULLIF($6, 0)) RETURNING id",
 		p.Country, p.Name, p.Points, p.Demon, p.GlobalRank, p.GDLID,
 	).Scan(&p.ID)
 	if err != nil {
 		return err
 	}
-	refreshRanks()
-	db.Exec("INSERT INTO player_history (player_id, points, global_rank) VALUES ($1,$2,$3)", p.ID, p.Points, p.GlobalRank)
+	if err := refreshRanks(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT INTO player_history (player_id, points, global_rank) VALUES ($1,$2,$3)", p.ID, p.Points, p.GlobalRank); err != nil {
+		return err
+	}
 	var rank int
-	if err := db.QueryRow("SELECT rank_order FROM players WHERE id=$1", p.ID).Scan(&rank); err != nil {
+	if err := tx.QueryRow("SELECT rank_order FROM players WHERE id=$1", p.ID).Scan(&rank); err != nil {
 		return err
 	}
 	detail := fmt.Sprintf("#%d", rank)
-	db.Exec("INSERT INTO player_events (event_type, player_name, country, detail) VALUES ('added',$1,$2,$3)", p.Name, p.Country, detail)
+	if _, err := tx.Exec("INSERT INTO player_events (event_type, player_name, country, detail) VALUES ('added',$1,$2,$3)", p.Name, p.Country, detail); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	notifyPlayerEvent("player-added", fmt.Sprintf("%s **%s** добавлен в список на **#%d место**", countryFlag(p.Country), p.Name, rank))
 	return nil
 }
 
-func dbUpdatePlayer(name string, p Player) error {
-	before, _ := dbGetPlayers()
+func dbUpdatePlayer(ctx context.Context, name string, p Player) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tx, err := beginRankingChange(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	before, err := getPlayersTx(tx)
+	if err != nil {
+		return err
+	}
 	var id int
-	err := db.QueryRow(
+	err = tx.QueryRow(
 		"UPDATE players SET country=$1, name=$2, points=$3, demon=$4, global_rank=$5, updated_at=NOW() WHERE lower(name) = lower($6) RETURNING id",
 		p.Country, p.Name, p.Points, p.Demon, p.GlobalRank, name,
 	).Scan(&id)
 	if err != nil {
 		return err
 	}
-	db.Exec("INSERT INTO player_history (player_id, points, global_rank) VALUES ($1,$2,$3)", id, p.Points, p.GlobalRank)
-	refreshRanks()
-	after, _ := dbGetPlayers()
-	recordRankChange(db, id, before, after)
-	return nil
+	if _, err := tx.Exec("INSERT INTO player_history (player_id, points, global_rank) VALUES ($1,$2,$3)", id, p.Points, p.GlobalRank); err != nil {
+		return err
+	}
+	if err := refreshRanks(tx); err != nil {
+		return err
+	}
+	after, err := getPlayersTx(tx)
+	if err != nil {
+		return err
+	}
+	if err := recordRankChange(tx, id, before, after); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func dbGetPlayer(name string) (Player, error) {
@@ -390,23 +437,31 @@ func dbGetHistory(name string) ([]HistoryPoint, error) {
 	return points, rows.Err()
 }
 
-func dbDeletePlayer(name string) error {
-	var country string
-	_ = db.QueryRow("SELECT country FROM players WHERE lower(name)=lower($1)", name).Scan(&country)
-	res, err := db.Exec("DELETE FROM players WHERE lower(name) = lower($1)", name)
+func dbDeletePlayer(ctx context.Context, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tx, err := beginRankingChange(ctx)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("игрок не найден")
+	defer tx.Rollback()
+	var country string
+	if err := tx.QueryRow("DELETE FROM players WHERE lower(name)=lower($1) RETURNING country", name).Scan(&country); err != nil {
+		return err
 	}
-	refreshRanks()
-	db.Exec("INSERT INTO player_events (event_type, player_name, country, detail) VALUES ('removed',$1,$2,'')", name, country)
+	if err := refreshRanks(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT INTO player_events (event_type, player_name, country, detail) VALUES ('removed',$1,$2,'')", name, country); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	notifyPlayerEvent("player-removed", fmt.Sprintf("%s **%s** удалён из списка", countryFlag(country), name))
 	return nil
 }
 
-func dbPing() error {
-	return db.Ping()
+func dbPing(ctx context.Context) error {
+	return db.PingContext(ctx)
 }
