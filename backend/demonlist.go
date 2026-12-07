@@ -180,12 +180,18 @@ func handleSearchDemonlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	found := search.Data.Users[0]
+	var found demonlistUser
+	exactMatch := false
 	for _, user := range search.Data.Users {
 		if strings.EqualFold(user.Username, name) {
 			found = user
+			exactMatch = true
 			break
 		}
+	}
+	if !exactMatch {
+		writeDemonlistError(w, http.StatusNotFound, "Точное совпадение игрока не найдено на demonlist.org")
+		return
 	}
 	points, _ := strconv.ParseFloat(found.Points, 64)
 

@@ -42,6 +42,11 @@ GACHA_API = frozenset({"/api/gacha/catalog", "/api/gacha/state", "/api/gacha/ope
 GACHA_PACK_SECONDS = 600
 GACHA_PACK_CAP = 10
 GACHA_CARDS_PER_PACK = 5
+GACHA_PACK_ODDS = (("common", 7500), ("rare", 1700), ("epic", 600), ("legendary", 170), ("mythic", 30))
+GACHA_PACK_LEVEL_LIMITS = {"common": None, "rare": 260, "epic": 100, "legendary": 35, "mythic": 10}
+GACHA_SCORE_TIERS = (("apex", 1, 1, 10000, 10000), ("mythic", 2, 10, 3000, 3800),
+    ("legendary", 11, 35, 1000, 1300), ("epic", 36, 100, 300, 380),
+    ("rare", 101, 260, 100, 130), ("uncommon", 261, 640, 30, 38))
 GACHA_LEVELS_URL = "https://api.demonlist.org/level/classic/list?limit=5000"
 GACHA_CACHE_SECONDS = 900
 GACHA_CACHE_LOCK = threading.Lock()
@@ -207,6 +212,10 @@ def db_init():
         con.execute("""CREATE TABLE IF NOT EXISTS gacha_pack_bank (
             account_id INTEGER PRIMARY KEY, packs INTEGER NOT NULL, next_pack_at INTEGER NOT NULL,
             FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS gacha_pack_inventory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, rarity TEXT NOT NULL,
+            created_at INTEGER NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_gacha_pack_inventory_account ON gacha_pack_inventory(account_id,id)")
         con.execute("""CREATE TABLE IF NOT EXISTS gacha_cards (
             id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, pack_id TEXT NOT NULL,
             level_id INTEGER NOT NULL, rarity TEXT NOT NULL, holo INTEGER NOT NULL, opened_at INTEGER NOT NULL,
@@ -282,6 +291,9 @@ def fetch_gacha_levels():
                     normalized.append(item)
             if not normalized:
                 raise ValueError("Global Demonlist catalog is empty")
+            max_placement = max(level["placement"] for level in normalized)
+            for item in normalized:
+                item["card_points"] = gacha_card_points(item["placement"], max_placement)
             GACHA_CACHE.update(levels=normalized, expires=now + GACHA_CACHE_SECONDS, updated_at=now_ts())
             return normalized
         except (OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, TypeError, ValueError):
@@ -304,6 +316,68 @@ def gacha_rarity(placement):
     if placement <= 640:
         return "uncommon"
     return "common"
+
+
+def gacha_card_points(placement, max_placement):
+    placement = max(1, int(placement))
+    max_placement = max(641, int(max_placement))
+    if placement == 1:
+        return 10000
+    for _tier, easiest, hardest, low_score, high_score in GACHA_SCORE_TIERS[1:]:
+        if easiest <= placement <= hardest:
+            progress = (hardest - placement) / max(1, hardest - easiest)
+            return int(round(low_score + progress * (high_score - low_score)))
+    progress = min(1.0, max(0.0, (max_placement - placement) / max(1, max_placement - 641)))
+    return int(round(10 + progress * 3))
+
+
+def gacha_pack_rarity(draw=None):
+    draw = secrets.randbelow(10000) if draw is None else int(draw)
+    if not 0 <= draw < 10000:
+        raise ValueError("pack rarity draw must be from 0 to 9999")
+    cumulative = 0
+    for rarity, weight in GACHA_PACK_ODDS:
+        cumulative += weight
+        if draw < cumulative:
+            return rarity
+    raise AssertionError("pack rarity weights must sum to 10000")
+
+
+def gacha_pack_pool(levels, pack_rarity):
+    limit = GACHA_PACK_LEVEL_LIMITS.get(pack_rarity)
+    pool = levels if limit is None else [level for level in levels if level["placement"] <= limit]
+    return pool or levels
+
+
+def sync_gacha_pack_inventory(con, account_id, pack_count, now):
+    rows = con.execute("SELECT id FROM gacha_pack_inventory WHERE account_id=? ORDER BY id", (account_id,)).fetchall()
+    if len(rows) > pack_count:
+        for (pack_id,) in rows[:len(rows) - pack_count]:
+            con.execute("DELETE FROM gacha_pack_inventory WHERE account_id=? AND id=?", (account_id, pack_id))
+        rows = rows[len(rows) - pack_count:]
+    for _ in range(max(0, pack_count - len(rows))):
+        con.execute("INSERT INTO gacha_pack_inventory(account_id,rarity,created_at) VALUES(?,?,?)",
+                    (account_id, gacha_pack_rarity(), now))
+    return con.execute("SELECT id,rarity,created_at FROM gacha_pack_inventory WHERE account_id=? ORDER BY id", (account_id,)).fetchall()
+
+
+def gacha_collection_score(card_rows, catalog):
+    per_level = {}
+    for row in card_rows:
+        level_id, _rarity, holo, copies = row[:4]
+        total, holo_count = per_level.setdefault(level_id, [0, 0])
+        per_level[level_id][0] += copies
+        if holo:
+            per_level[level_id][1] += copies
+    score = 0.0
+    max_placement = max((level.get("placement", 1) for level in catalog.values()), default=641)
+    for level_id, (copies, holo_copies) in per_level.items():
+        level = catalog.get(level_id, {})
+        base = int(level.get("card_points", gacha_card_points(level.get("placement", 641), max_placement)))
+        total_harmonic = sum(1 / n for n in range(1, copies + 1))
+        holo_harmonic = sum(1 / n for n in range(1, holo_copies + 1))
+        score += base * (total_harmonic + 2 * holo_harmonic)
+    return int(round(score))
 
 
 def reconcile_gacha_bank(packs, next_pack_at, now):
@@ -539,15 +613,21 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("UPDATE gacha_pack_bank SET packs=?,next_pack_at=? WHERE account_id=?", (packs, next_pack_at, account[0]))
                 rows = con.execute("""SELECT level_id,rarity,holo,COUNT(*),MAX(opened_at),MAX(id)
                     FROM gacha_cards WHERE account_id=? GROUP BY level_id,rarity,holo ORDER BY MAX(id) DESC""", (account[0],)).fetchall()
+                pack_inventory = sync_gacha_pack_inventory(con, account[0], packs, now)
                 favorite_ids = [row[0] for row in con.execute(
                     "SELECT level_id FROM gacha_favorites WHERE account_id=? ORDER BY created_at DESC,level_id", (account[0],)).fetchall()]
             try:
                 catalog = {level["id"]: level for level in fetch_gacha_levels()}
             except (OSError, ValueError, KeyError):
                 catalog = {}
-            cards = [{"level": catalog.get(row[0], {"id": row[0], "name": f"Unknown level {row[0]}", "placement": 0, "points": "", "holder": "", "verification_url": ""}),
-                      "rarity": row[1], "holo": bool(row[2]), "copies": row[3], "last_opened_at": row[4], "id": row[5]} for row in rows]
-            return self.send_json({"account": account_payload(account), "bank": gacha_bank_payload(packs, next_pack_at, now), "cards": cards, "favorite_ids": favorite_ids, "total_cards": sum(card["copies"] for card in cards)})
+            max_placement = max((level.get("placement", 1) for level in catalog.values()), default=641)
+            cards = [{"level": catalog.get(row[0], {"id": row[0], "name": f"Unknown level {row[0]}", "placement": 0, "points": "", "holder": "", "verification_url": "", "card_points": 0}),
+                      "rarity": row[1], "holo": bool(row[2]), "copies": row[3], "last_opened_at": row[4], "id": row[5],
+                      "card_points": int(catalog.get(row[0], {}).get("card_points", gacha_card_points(catalog.get(row[0], {}).get("placement", 641), max_placement))) * (3 if row[2] else 1)} for row in rows]
+            catalog_by_id = catalog
+            return self.send_json({"account": account_payload(account), "bank": gacha_bank_payload(packs, next_pack_at, now),
+                "cards": cards, "favorite_ids": favorite_ids, "packs_inventory": [{"id": row[0], "rarity": row[1]} for row in pack_inventory],
+                "total_cards": sum(card["copies"] for card in cards), "score": gacha_collection_score(rows, catalog_by_id)})
         if parsed.path == "/api/friends":
             with db_connection() as con:
                 account = self.current_account(con)
@@ -652,9 +732,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"favorite_ids": favorite_ids})
         if self.path == "/api/gacha/open":
             payload = self.read_json()
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or ("pack_id" in payload and (type(payload["pack_id"]) is not int or payload["pack_id"] < 1)):
                 return self.send_json({"error": "Некорректный запрос."}, 400)
-            if not self.allow("gacha_open", 12, 60):
+            if not self.allow("gacha_open", 60, 60):
                 return self.send_json({"error": "Слишком много открытий паков. Попробуйте позже."}, 429)
             with db_connection() as con:
                 if not self.current_account(con):
@@ -677,25 +757,41 @@ class Handler(BaseHTTPRequestHandler):
                     packs, next_pack_at = 1, now + GACHA_PACK_SECONDS
                 else:
                     packs, next_pack_at = reconcile_gacha_bank(row[0], row[1], now)
-                if packs < 1:
+                inventory = sync_gacha_pack_inventory(con, account[0], packs, now)
+                if not inventory:
                     con.execute("INSERT INTO gacha_pack_bank(account_id,packs,next_pack_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET packs=excluded.packs,next_pack_at=excluded.next_pack_at", (account[0], packs, next_pack_at))
                     con.commit()
-                    return self.send_json({"error": "Пак закончился. Следующий появится по таймеру.", "bank": gacha_bank_payload(packs, next_pack_at, now)}, 409)
+                    return self.send_json({"error": "Пак закончился. Следующий появится по таймеру.", "bank": gacha_bank_payload(packs, next_pack_at, now), "packs_inventory": []}, 409)
+                requested_pack_id = payload.get("pack_id")
+                selected = next((item for item in inventory if item[0] == requested_pack_id), None) if requested_pack_id is not None else inventory[0]
+                if selected is None:
+                    con.rollback()
+                    return self.send_json({"error": "Этот пак уже недоступен."}, 409)
+                inventory_id, pack_rarity, _created_at = selected
+                pool = gacha_pack_pool(levels, pack_rarity)
                 pack_id = secrets.token_urlsafe(12)
                 opened = []
+                max_placement = max((level.get("placement", 1) for level in levels), default=641)
                 for _ in range(GACHA_CARDS_PER_PACK):
-                    level = secrets.choice(levels)
+                    level = secrets.choice(pool)
+                    level = {**level, "card_points": int(level.get("card_points", gacha_card_points(level["placement"], max_placement)))}
                     rarity = gacha_rarity(level["placement"])
                     holo = secrets.randbelow(100) < 10
                     cur = con.execute("INSERT INTO gacha_cards(account_id,pack_id,level_id,rarity,holo,opened_at) VALUES(?,?,?,?,?,?)", (account[0], pack_id, level["id"], rarity, int(holo), now))
-                    opened.append({"id": cur.lastrowid, "level": level, "rarity": rarity, "holo": holo})
+                    opened.append({"id": cur.lastrowid, "level": level, "rarity": rarity, "holo": holo,
+                                   "card_points": level.get("card_points", 0) * (3 if holo else 1)})
                 was_full = packs >= GACHA_PACK_CAP
                 packs -= 1
                 if was_full or not next_pack_at:
                     next_pack_at = now + GACHA_PACK_SECONDS
+                con.execute("DELETE FROM gacha_pack_inventory WHERE account_id=? AND id=?", (account[0], inventory_id))
                 con.execute("INSERT INTO gacha_pack_bank(account_id,packs,next_pack_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET packs=excluded.packs,next_pack_at=excluded.next_pack_at", (account[0], packs, next_pack_at))
+                remaining_inventory = con.execute("SELECT id,rarity FROM gacha_pack_inventory WHERE account_id=? ORDER BY id", (account[0],)).fetchall()
                 con.commit()
-            return self.send_json({"pack": opened, "bank": gacha_bank_payload(packs, next_pack_at, now), "cards_added": GACHA_CARDS_PER_PACK}, 201)
+            return self.send_json({"pack": opened, "pack_rarity": pack_rarity,
+                "bank": gacha_bank_payload(packs, next_pack_at, now),
+                "packs_inventory": [{"id": item[0], "rarity": item[1]} for item in remaining_inventory],
+                "cards_added": GACHA_CARDS_PER_PACK}, 201)
         if self.path == "/api/friends/requests":
             if not self.allow("friend_request", 12, 300):
                 return self.send_json({"error": "Слишком много запросов в друзья. Попробуйте позже."}, 429)

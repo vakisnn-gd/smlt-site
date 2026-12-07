@@ -168,6 +168,31 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class GachaRarityAndScoreTests(unittest.TestCase):
+    def test_pack_drop_odds_boundaries_are_weighted_and_cover_all_types(self):
+        expected = {0: "common", 7499: "common", 7500: "rare", 9199: "rare",
+                    9200: "epic", 9799: "epic", 9800: "legendary", 9969: "legendary",
+                    9970: "mythic", 9999: "mythic"}
+        self.assertEqual({roll: server.gacha_pack_rarity(roll) for roll in expected}, expected)
+        self.assertEqual(sum(weight for _rarity, weight in server.GACHA_PACK_ODDS), 10000)
+
+    def test_card_score_tracks_rank_and_holo_duplicates_diminish(self):
+        expected = {1: 10000, 2: 3800, 10: 3000, 11: 1300, 35: 1000, 36: 380,
+                    100: 300, 101: 130, 260: 100, 261: 38, 640: 30, 641: 13, 1862: 10}
+        self.assertEqual({rank: server.gacha_card_points(rank, 1862) for rank in expected}, expected)
+        catalog = {7: {"card_points": 100}}
+        rows = [(7, "rare", 0, 2), (7, "rare", 1, 1)]
+        self.assertEqual(server.gacha_collection_score(rows, catalog), 383)
+        self.assertEqual(server.gacha_collection_score([(7, "rare", 1, 1)], catalog), 300)
+
+    def test_pack_rarity_sets_minimum_card_tier(self):
+        levels = [{"id": rank, "placement": rank} for rank in range(1, 700)]
+        for pack_rarity, limit in (("common", 699), ("rare", 260), ("epic", 100), ("legendary", 35), ("mythic", 10)):
+            pool = server.gacha_pack_pool(levels, pack_rarity)
+            self.assertTrue(pool)
+            self.assertLessEqual(max(item["placement"] for item in pool), limit)
+
+
 class GachaPacksApiTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory(prefix="messenger-gacha-test-")
@@ -233,9 +258,12 @@ class GachaPacksApiTests(unittest.TestCase):
         status, first = self.call("GET", "/api/gacha/state")
         self.assertEqual(status, 200)
         self.assertEqual(first["bank"]["packs"], 1)
+        self.assertEqual(len(first["packs_inventory"]), 1)
+        self.assertIn(first["packs_inventory"][0]["rarity"], {"common", "rare", "epic", "legendary", "mythic"})
         status, second = self.call("GET", "/api/gacha/state")
         self.assertEqual(status, 200)
         self.assertEqual(second["bank"]["packs"], 1)
+        self.assertEqual(second["packs_inventory"], first["packs_inventory"])
         with server.db_connection() as con:
             row = con.execute("SELECT packs,next_pack_at FROM gacha_pack_bank WHERE account_id=1").fetchone()
         self.assertEqual(row[0], 1)
@@ -277,12 +305,19 @@ class GachaPacksApiTests(unittest.TestCase):
         opened_payload = json.loads(opened.read())
         self.assertEqual(opened.status, 201)
         self.assertEqual(len(opened_payload["pack"]), server.GACHA_CARDS_PER_PACK)
+        self.assertIn(opened_payload["pack_rarity"], {"common", "rare", "epic", "legendary", "mythic"})
+        self.assertTrue(all(card["card_points"] > 0 for card in opened_payload["pack"]))
+        limit = server.GACHA_PACK_LEVEL_LIMITS[opened_payload["pack_rarity"]]
+        if limit is not None:
+            self.assertTrue(all(card["level"]["placement"] <= limit for card in opened_payload["pack"]))
         conn.request("GET", "/api/gacha/state", headers=self.headers)
         state = conn.getresponse()
         state_payload = json.loads(state.read())
         self.assertEqual(state.status, 200)
         self.assertEqual(state_payload["bank"]["packs"], 0)
+        self.assertEqual(state_payload["packs_inventory"], [])
         self.assertEqual(state_payload["total_cards"], server.GACHA_CARDS_PER_PACK)
+        self.assertGreater(state_payload["score"], 0)
         conn.close()
 
     def test_unauthenticated_open_does_not_fetch_catalog(self):

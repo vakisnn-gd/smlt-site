@@ -75,6 +75,16 @@ func initDB() {
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetConnMaxIdleTime(1 * time.Minute)
 
+	// Seed defaults only when the corresponding tables are first created. An
+	// intentionally emptied production table must stay empty after a restart.
+	var playersTableExists, eventsTableExists bool
+	if err := db.QueryRow("SELECT to_regclass('players') IS NOT NULL").Scan(&playersTableExists); err != nil {
+		log.Fatal("Failed to inspect players table:", err)
+	}
+	if err := db.QueryRow("SELECT to_regclass('events') IS NOT NULL").Scan(&eventsTableExists); err != nil {
+		log.Fatal("Failed to inspect events table:", err)
+	}
+
 	if err := db.Ping(); err != nil {
 		log.Fatal("Failed to ping database:", err)
 	}
@@ -164,11 +174,13 @@ func initDB() {
 	}
 
 	var count int
-	db.QueryRow("SELECT COUNT(*) FROM players").Scan(&count)
-	if count == 0 {
+	if !playersTableExists {
 		seedPlayers()
 	}
-	seedEventsIfEmpty()
+	if !eventsTableExists {
+		seedEventsIfEmpty()
+	}
+	db.QueryRow("SELECT COUNT(*) FROM players").Scan(&count)
 	normalizeStoredEventVideoIDs()
 	db.Exec(`INSERT INTO player_history (player_id, points, global_rank)
 		SELECT p.id, p.points, p.global_rank FROM players p

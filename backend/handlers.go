@@ -443,6 +443,12 @@ func handleUpdatePlayer(w http.ResponseWriter, r *http.Request) {
 	req.Name = sanitizeInput(req.Name)
 	req.Demon = sanitizeInput(req.Demon)
 
+	if req.Name == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Имя обязательно"})
+		return
+	}
 	if len(req.Name) > 30 || len(req.Demon) > 50 {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Превышена длина полей"})
