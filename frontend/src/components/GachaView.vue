@@ -99,7 +99,7 @@ async function openPacks(requestedCount = 1) {
   opening.value = true
   error.value = ''
   reveal.value = []
-  const before = new Set(cards.value.map(cardKey))
+  const before = new Set(cards.value.map(card => card.level.id))
   const opened = []
   let latestBank = bank.value
   const count = Math.min(Math.max(1, requestedCount), bank.value.packs)
@@ -107,7 +107,7 @@ async function openPacks(requestedCount = 1) {
     for (let index = 0; index < count; index += 1) {
       const result = await request('/api/gacha/open', {method: 'POST', body: JSON.stringify({})})
       latestBank = result.bank
-      opened.push(...(result.pack || []).map(card => { const key = cardKey(card); const isNew = !before.has(key); before.add(key); return {...card, isNew} }))
+      opened.push(...(result.pack || []).map(card => { const id = card.level.id; const isNew = !before.has(id); before.add(id); return {...card, isNew} }))
       bank.value = latestBank
       reveal.value = [...opened]
       if (index + 1 < count) await new Promise(resolve => setTimeout(resolve, 220))
@@ -142,9 +142,12 @@ async function toggleFavorite(levelId) {
 function signIn() { location.href = 'https://max.smlt.lol/?return=gacha' }
 function cardTitle(card) { return card.level?.name || (isEnglish.value ? 'Unknown level' : 'Неизвестный уровень') }
 function cardHref(card) {
+  const videoId = youtubeId(card)
+  if (videoId) return `https://www.youtube.com/watch?v=${videoId}`
   const value = String(card.level?.verification_url || '').trim()
   if (/^https:\/\//i.test(value)) return value
-  return `https://demonlist.org/level/${encodeURIComponent(card.level?.id || '')}`
+  if (/^(?:youtube\.com|www\.youtube\.com|youtu\.be)\//i.test(value)) return `https://${value}`
+  return 'https://demonlist.org/'
 }
 function youtubeId(card) {
   const value = String(card.level?.verification_url || '').trim()
