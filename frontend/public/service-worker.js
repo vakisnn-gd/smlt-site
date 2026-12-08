@@ -1,4 +1,4 @@
-const CACHE_NAME = 'smlt-shell-v3'
+const CACHE_NAME = 'smlt-shell-v16'
 const SHELL_URL = '/'
 const SHELL_ICONS = ['/manifest.webmanifest', '/favicon2.ico', '/icon.svg']
 

@@ -2,14 +2,10 @@ package main
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
-	"encoding/hex"
 	"image"
 	"image/color"
 	"image/png"
-	"log"
 	"math/big"
 	"net/http"
 	"strings"
@@ -27,79 +23,7 @@ var (
 	nonces     = make(map[string]time.Time)
 	rateLimits = make(map[string]*RateLimit)
 	mu         sync.Mutex
-
-	captchaWords []string
-
-	// AES-256-GCM encrypted captcha words
-	encryptedCaptchaWords = []string{
-		"0000000000000000000000006d68923d1bcc3b305eb79454237c4e8086aa94854ae542",
-		"01010101010101010101010191e445b4a06dc2784bebe0882c9a2087a16df3b4133e08",
-		"020202020202020202020202ecd6e677cf1af81a1a0a66cbcee5c569721a82c5b281",
-		"030303030303030303030303756de00f7a62f5920ef0ed5ed9c5d8225d6375381967",
-		"0404040404040404040404049650dac7e6298a52b91f276249a9fb2705d2e60ac3a5",
-		"050505050505050505050505f2b3f46dd57a62c3233df0155696a09199bda790dff751",
-		"060606060606060606060606541c40471143bf7355054240166920792b2a6b05dd8fc5",
-		"070707070707070707070707036735427ba8dbdce2fe18889f047cb00ad8b9da5a2a",
-		"0808080808080808080808080d08baa09fbacadd34280f46f02e479cda5eda20281d4c",
-		"090909090909090909090909a6f40b599e19e607e1cdf7995d1691f0fc7cbb5a55e5",
-		"0a0a0a0a0a0a0a0a0a0a0a0ad20834ebba97f2b5db63ad843e250c43e940a6f891ba",
-		"0b0b0b0b0b0b0b0b0b0b0b0bd1f035839a0ae88a56eb1601986876ba0236ccff7516",
-		"0c0c0c0c0c0c0c0c0c0c0c0c2dffaed40e4b03047df753602de2ceb9a39acaec2611",
-		"0d0d0d0d0d0d0d0d0d0d0d0d80661169348a409de21effa3cbffa23d710e243a3e42d3",
-		"0e0e0e0e0e0e0e0e0e0e0e0ea62b1d12f0c6f0919796ff869b86588f525eba5bba",
-		"0f0f0f0f0f0f0f0f0f0f0f0f8257bc6a6d6ad315b1756240afb307bd308a978777c7",
-		"1010101010101010101010109af865c3e4a977b2b34987aef93b86e55ba03e2794",
-		"111111111111111111111111ede4a473dfd5accc2ad81e8d7ef758a3f22e97f2228e",
-		"12121212121212121212121232c9b9f31eb45663692ef2e36d81e88116fff40a2feb",
-		"1313131313131313131313134ea1d8fc7e206dce554cdd12e04cb75ca12fbfa649cd",
-		"1414141414141414141414141db3ddc44a871fc064f3db95d3db5581a93761e731",
-		"15151515151515151515151577be4a557c10ad69d53d53b0b7d29b5e1307ffc66418",
-		"161616161616161616161616d3f789a9da64f6f40bc3403996e188668d62ab02f662",
-		"171717171717171717171717dd4e0f41d941810d5d1765cef1b65339e4897a11cb3b",
-		"181818181818181818181818fd59001ab8d33a2a3dcfd31382801f9bf38b2398b898",
-		"1919191919191919191919193dea6ab30d4477acbacf057633b1d76ab2479e9b74",
-		"1a1a1a1a1a1a1a1a1a1a1a1a7653dc05050f0508c5e9ae6d89187cfd3201665ba3",
-		"1b1b1b1b1b1b1b1b1b1b1b1b935716c9f5b6f0930c8cf2e14b9575fec8b4906e6f5ca132",
-		"1c1c1c1c1c1c1c1c1c1c1c1cc80bd3b04b30d0330804fead5553ecbe53e1bcff744c",
-		"1d1d1d1d1d1d1d1d1d1d1d1d51b7fe60dbd7fe3ee139260f600a58f681f1d919cf",
-	}
-
-	captchaAESKey = []byte{
-		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
-		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
-		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
-		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
-	}
 )
-
-func initCaptchaWords() {
-	block, err := aes.NewCipher(captchaAESKey)
-	if err != nil {
-		log.Fatalf("Failed to create AES cipher: %v", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		log.Fatalf("Failed to create GCM: %v", err)
-	}
-
-	nonceSize := gcm.NonceSize()
-	captchaWords = make([]string, len(encryptedCaptchaWords))
-	for i, enc := range encryptedCaptchaWords {
-		data, err := hex.DecodeString(enc)
-		if err != nil {
-			log.Fatalf("Failed to decode captcha word %d: %v", i, err)
-		}
-		if len(data) < nonceSize {
-			log.Fatalf("Encrypted captcha word %d is too short", i)
-		}
-		nonce, ciphertext := data[:nonceSize], data[nonceSize:]
-		plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
-		if err != nil {
-			log.Fatalf("Failed to decrypt captcha word %d: %v", i, err)
-		}
-		captchaWords[i] = string(plaintext)
-	}
-}
 
 func randInt(max int) int {
 	n, _ := rand.Int(rand.Reader, big.NewInt(int64(max)))
@@ -107,7 +31,13 @@ func randInt(max int) int {
 }
 
 func randWord() string {
-	return captchaWords[randInt(len(captchaWords))]
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	const length = 6
+	answer := make([]byte, length)
+	for i := range answer {
+		answer[i] = alphabet[randInt(len(alphabet))]
+	}
+	return string(answer)
 }
 
 func createCaptcha() *Captcha {
@@ -145,14 +75,14 @@ func consumeCaptcha(id string, nonceVal string) (*Captcha, bool) {
 	return c, true
 }
 
-func captchaExists(id string) bool {
+func captchaAnswer(id string) (string, bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	c, ok := captchas[id]
 	if !ok || time.Since(c.CreatedAt) > captchaTTL {
-		return false
+		return "", false
 	}
-	return true
+	return c.Answer, true
 }
 
 func drawCaptchaImage(answer string) []byte {
@@ -306,15 +236,11 @@ func handleCaptchaImage(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/captcha/image/")
 	id = sanitizeInput(id)
 
-	if !captchaExists(id) {
+	answer, ok := captchaAnswer(id)
+	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-
-	mu.Lock()
-	c := captchas[id]
-	answer := c.Answer
-	mu.Unlock()
 
 	pngData := drawCaptchaImage(answer)
 

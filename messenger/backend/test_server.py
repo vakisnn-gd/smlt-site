@@ -164,15 +164,11 @@ class FriendsAndNotificationsApiTests(unittest.TestCase):
         self.assertEqual(result["notifications"][0]["room"], "shared")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class GachaRarityAndScoreTests(unittest.TestCase):
     def test_pack_drop_odds_boundaries_are_weighted_and_cover_all_types(self):
-        expected = {0: "common", 7499: "common", 7500: "rare", 9199: "rare",
-                    9200: "epic", 9799: "epic", 9800: "legendary", 9969: "legendary",
-                    9970: "mythic", 9999: "mythic"}
+        expected = {0: "common", 9499: "common", 9500: "rare", 9899: "rare",
+                    9900: "epic", 9979: "epic", 9980: "legendary", 9997: "legendary",
+                    9998: "mythic", 9999: "mythic"}
         self.assertEqual({roll: server.gacha_pack_rarity(roll) for roll in expected}, expected)
         self.assertEqual(sum(weight for _rarity, weight in server.GACHA_PACK_ODDS), 10000)
 
@@ -254,6 +250,36 @@ class GachaPacksApiTests(unittest.TestCase):
         conn.close()
         return response.status, result
 
+    def test_promo_code_awards_two_legendary_packs_once_per_account(self):
+        status, result = self.call("POST", "/api/gacha/redeem", body=json.dumps({"code": "КОЧГОЛДА"}))
+        self.assertEqual(status, 200)
+        self.assertEqual(result["packs_awarded"], 2)
+        self.assertEqual(result["pack_rarity"], "legendary")
+        self.assertEqual(result["bank"]["packs"], 2)
+        self.assertEqual([item["rarity"] for item in result["packs_inventory"]], ["legendary", "legendary"])
+        status, duplicate = self.call("POST", "/api/gacha/redeem", body=json.dumps({"code": "кочголда"}))
+        self.assertEqual(status, 409)
+        self.assertIn("уже использован", duplicate["error"])
+
+    def test_promo_bonus_is_preserved_above_timed_pack_cap(self):
+        with server.db_connection() as con:
+            now = server.now_ts()
+            con.execute("INSERT INTO gacha_pack_bank(account_id,packs,next_pack_at) VALUES(1,10,0)", ())
+            con.executemany("INSERT INTO gacha_pack_inventory(account_id,rarity,created_at) VALUES(1,?,?)",
+                [(server.gacha_pack_rarity(), now) for _ in range(server.GACHA_PACK_CAP)])
+        status, result = self.call("POST", "/api/gacha/redeem", body=json.dumps({"code": "кочголда"}))
+        self.assertEqual(status, 200)
+        self.assertEqual(result["bank"]["packs"], 12)
+        status, state = self.call("GET", "/api/gacha/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["bank"]["packs"], 12)
+        self.assertEqual(len(state["packs_inventory"]), 12)
+        self.assertEqual(sum(item["rarity"] == "legendary" for item in state["packs_inventory"]), 2)
+
+    def test_promo_code_requires_login(self):
+        status, _ = self.call("POST", "/api/gacha/redeem", body=json.dumps({"code": "кочголда"}), authenticated=False)
+        self.assertEqual(status, 401)
+
     def test_state_initial_pack_is_saved_and_not_regenerated_on_refresh(self):
         status, first = self.call("GET", "/api/gacha/state")
         self.assertEqual(status, 200)
@@ -318,6 +344,11 @@ class GachaPacksApiTests(unittest.TestCase):
         self.assertEqual(state_payload["packs_inventory"], [])
         self.assertEqual(state_payload["total_cards"], server.GACHA_CARDS_PER_PACK)
         self.assertGreater(state_payload["score"], 0)
+        conn.request("GET", "/api/gacha/profile?nickname=GachaUser", headers=self.headers)
+        profile = conn.getresponse()
+        profile_payload = json.loads(profile.read())
+        self.assertEqual(profile.status, 200)
+        self.assertEqual(profile_payload["packs_opened"], 1)
         conn.close()
 
     def test_unauthenticated_open_does_not_fetch_catalog(self):
@@ -335,3 +366,108 @@ class GachaPacksApiTests(unittest.TestCase):
         self.assertEqual(server.reconcile_gacha_bank(2, 1000, 2200), (5, 2800))
         self.assertEqual(server.reconcile_gacha_bank(9, 1000, 1600), (10, 0))
         self.assertEqual(server.reconcile_gacha_bank(10, 1000, 1600), (10, 0))
+
+
+    def test_new_registration_receives_ten_persisted_packs(self):
+        status, _result = self.call("POST", "/api/auth/register", body=json.dumps({
+            "nickname": "FreshCollector", "password": "long-test-password-2026"
+        }), extra_headers={"Origin": "https://max.smlt.lol"})
+        self.assertEqual(status, 201)
+        with server.db_connection() as con:
+            account_id = con.execute("SELECT id FROM accounts WHERE nickname_key='freshcollector'").fetchone()[0]
+            self.assertEqual(con.execute("SELECT packs FROM gacha_pack_bank WHERE account_id=?", (account_id,)).fetchone()[0], 10)
+            rows = con.execute("SELECT rarity FROM gacha_pack_inventory WHERE account_id=?", (account_id,)).fetchall()
+        self.assertEqual(len(rows), 10)
+        self.assertTrue(all(row[0] in {"common", "rare", "epic", "legendary", "mythic"} for row in rows))
+
+    def test_public_profiles_and_score_leaderboard(self):
+        with server.db_connection() as con:
+            con.execute("INSERT INTO gacha_cards(account_id,pack_id,level_id,rarity,holo,opened_at) VALUES(1,'rank-test',1,'apex',0,1)")
+            con.execute("INSERT INTO gacha_pack_openings(pack_id,account_id,opened_at) VALUES('rank-test',1,1)")
+        status, board = self.call("GET", "/api/gacha/players", authenticated=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(board["players"][0]["nickname"], "GachaUser")
+        self.assertEqual(board["players"][0]["score"], 10000)
+        self.assertEqual(board["players"][0]["packs_opened"], 1)
+        status, profile = self.call("GET", "/api/gacha/profile?nickname=GachaUser", authenticated=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(profile["rank"], 1)
+        self.assertEqual(profile["cards"][0]["card_points"], 10000)
+
+    def test_public_profile_reports_outgoing_friend_request(self):
+        with server.db_connection() as con:
+            con.execute("""INSERT INTO accounts
+                (id,nickname,registered_nickname,nickname_key,password_salt,password_hash,
+                 recovery_salt,recovery_hash,token_hash,avatar_id,color_id,created_at)
+                VALUES(2,'SecondUser','SecondUser','seconduser',x'00',x'00',x'00',x'00',?, 'avatar1','violet',1)""",
+                (server.token_hash("second-profile-account"),))
+            con.execute("INSERT INTO friend_requests(requester_id,recipient_id,created_at) VALUES(1,2,1)")
+        status, profile = self.call("GET", "/api/gacha/profile?nickname=SecondUser")
+        self.assertEqual(status, 200)
+        self.assertFalse(profile["is_friend"])
+        self.assertTrue(profile["friend_request_pending"])
+
+    def test_trade_is_friend_only_locks_cards_and_transfers_atomically(self):
+        other_session = server.new_session_token()
+        with server.db_connection() as con:
+            con.execute("""INSERT INTO accounts
+                (id,nickname,registered_nickname,nickname_key,password_salt,password_hash,
+                 recovery_salt,recovery_hash,token_hash,avatar_id,color_id,created_at)
+                VALUES(2,'SecondUser','SecondUser','seconduser',x'00',x'00',x'00',x'00',?, 'avatar1','violet',1)""",
+                (server.token_hash("second-trade-account"),))
+            con.execute("INSERT INTO account_sessions(token_hash,account_id,expires_at,created_at) VALUES(?,?,?,?)",
+                (server.token_hash(other_session), 2, server.now_ts() + 3600, server.now_ts()))
+            con.execute("INSERT INTO friendships(account_a,account_b,created_at) VALUES(1,2,1)")
+            con.execute("INSERT INTO gacha_cards(account_id,pack_id,level_id,rarity,holo,opened_at) VALUES(1,'a',1,'apex',0,1)")
+            own_card = con.execute("SELECT MAX(id) FROM gacha_cards WHERE account_id=1").fetchone()[0]
+            con.execute("INSERT INTO gacha_cards(account_id,pack_id,level_id,rarity,holo,opened_at) VALUES(2,'b',2,'mythic',0,1)")
+            their_card = con.execute("SELECT MAX(id) FROM gacha_cards WHERE account_id=2").fetchone()[0]
+        status, created = self.call("POST", "/api/gacha/trades", body=json.dumps({
+            "recipient_nickname": "SecondUser", "offer": [own_card], "request": [their_card]
+        }))
+        self.assertEqual(status, 201)
+        status, _locked = self.call("POST", "/api/gacha/trades", body=json.dumps({
+            "recipient_nickname": "SecondUser", "offer": [own_card], "request": []
+        }))
+        self.assertEqual(status, 409)
+        status, incoming = self.call("GET", "/api/gacha/trades", extra_headers={"Cookie": f"{server.SESSION_COOKIE}={other_session}"})
+        self.assertEqual(status, 200)
+        self.assertTrue(incoming["trades"][0]["incoming"])
+        status, accepted = self.call("POST", f"/api/gacha/trades/{created['trade_id']}/accept", body="{}",
+                                     extra_headers={"Cookie": f"{server.SESSION_COOKIE}={other_session}"})
+        self.assertEqual(status, 200)
+        self.assertEqual(accepted["status"], "accepted")
+        with server.db_connection() as con:
+            owners = dict(con.execute("SELECT id,account_id FROM gacha_cards WHERE id IN (?,?)", (own_card, their_card)))
+        self.assertEqual(owners, {own_card: 2, their_card: 1})
+
+    def test_trade_rejects_non_friend_and_public_profile_is_read_only(self):
+        status, _ = self.call("POST", "/api/gacha/trades", body=json.dumps({
+            "recipient_nickname": "MissingFriend", "offer": [1], "request": []
+        }))
+        self.assertEqual(status, 404)
+        status, _ = self.call("POST", "/api/gacha/trades", body=json.dumps({
+            "recipient_nickname": "GachaUser", "offer": [1], "request": []
+        }))
+        self.assertEqual(status, 404)
+
+    def test_drop_chances_are_zero_outside_pack_pool_and_normalized_inside(self):
+        levels = [{"id": rank, "placement": rank} for rank in range(1, 701)]
+        totals = server.gacha_pack_weight_totals(levels)
+        self.assertEqual(server.gacha_drop_chances(levels, 261, totals)["rare"]["per_card"], 0)
+        self.assertEqual(server.gacha_drop_chances(levels, 11, totals)["mythic"]["per_card"], 0)
+        for rarity in server.GACHA_PACK_LEVEL_LIMITS:
+            pool = server.gacha_pack_pool(levels, rarity)
+            total_chance = sum(server.gacha_drop_chances(levels, item["placement"], totals)[rarity]["per_card"] for item in pool)
+            self.assertAlmostEqual(total_chance, 1.0)
+
+    def test_featured_card_odds_reflect_the_additional_reduction(self):
+        levels = [{"id": rank, "placement": rank} for rank in range(1, 1863)]
+        chances = server.gacha_drop_chances(levels, 5)["common"]["per_card"] * 100
+        grief = server.gacha_drop_chances(levels, 1)["common"]["per_card"] * 100
+        self.assertAlmostEqual(chances, 24 / 1_748_881 * 100, delta=0.00001)
+        self.assertAlmostEqual(grief, 13 / 1_748_881 * 100, delta=0.00001)
+
+
+if __name__ == "__main__":
+    unittest.main()

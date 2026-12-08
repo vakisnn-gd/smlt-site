@@ -1,8 +1,8 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 import { countryMeta } from '../data'
 import RecentChanges from './RecentChanges.vue'
-import PlayerDetailsView from './PlayerDetailsView.vue'
+const PlayerDetailsView = defineAsyncComponent(() => import('./PlayerDetailsView.vue'))
 
 const props = defineProps({players: Array, changes: Array, hasMoreChanges: Boolean, loadingMoreChanges: Boolean, loading: Boolean, error: String, lang: String, isAdmin: Boolean, playerId: String})
 const emit = defineEmits(['edit', 'delete', 'delete-change', 'load-more-changes', 'retry', 'open-player', 'close-player'])
@@ -61,18 +61,20 @@ const selected = computed(() => props.playerId ? sorted.value.find(player => Str
           <div v-if="loading" class="large-state"><span class="loader"></span><p>{{ lang === 'en' ? 'Loading leaderboard…' : 'Загружаем рейтинг…' }}</p></div>
           <div v-else-if="error" class="large-state error-state"><p>{{ error }}</p><button class="primary-button" @click="$emit('retry')">{{ lang === 'en' ? 'Try again' : 'Повторить' }}</button></div>
           <template v-else>
-            <div class="table-header"><span>{{ lang === 'en' ? 'Top' : 'Топ' }}</span><span>{{ lang === 'en' ? 'Country' : 'Страна' }}</span><span>{{ lang === 'en' ? 'Player' : 'Игрок' }}</span><span>{{ lang === 'en' ? 'Points' : 'Очки' }}</span><span>{{ lang === 'en' ? 'Hardest' : 'Хардест' }}</span><span>{{ lang === 'en' ? 'Global rank' : 'Мировой рейтинг' }}</span><span v-if="isAdmin"></span></div>
-            <div class="player-list">
-              <article v-for="player in visible" :key="player.id" :class="['player-row', {'top-three': player.rank <= 3}]">
-                <span class="rank">{{ player.rank }}</span>
-                <img v-if="countryMeta(player.country, lang).flagSrc" class="flag" :src="countryMeta(player.country, lang).flagSrc" :alt="countryMeta(player.country, lang).name" :title="countryMeta(player.country, lang).name"><span v-else class="flag" :title="countryMeta(player.country, lang).name">{{ countryMeta(player.country, lang).flag }}</span>
-                <div class="player-cell"><button class="player-name-button" @click.stop="emit('open-player', player.gdlId || player.id)">{{ player.name }}</button><small class="mobile-demon">{{ player.demon }}</small></div>
-                <strong class="points">{{ Number(player.points).toFixed(2) }}</strong>
-                <span class="demon">{{ player.demon || '—' }}<small v-if="player.demonPlacement"> #{{ player.demonPlacement }}</small></span>
-                <span class="global-rank">#{{ player.globalRank || '—' }}</span>
-                <div v-if="isAdmin" class="row-actions"><button title="Edit" @click="$emit('edit', player)">✎</button><button title="Delete" @click="$emit('delete', player)">×</button></div>
+            <div role="table" :aria-label="lang === 'en' ? 'SMLT player leaderboard' : 'Рейтинг игроков SMLT'">
+            <div class="table-header" role="row"><span role="columnheader">{{ lang === 'en' ? 'Top' : 'Топ' }}</span><span role="columnheader">{{ lang === 'en' ? 'Country' : 'Страна' }}</span><span role="columnheader">{{ lang === 'en' ? 'Player' : 'Игрок' }}</span><span role="columnheader">{{ lang === 'en' ? 'Points' : 'Очки' }}</span><span role="columnheader">{{ lang === 'en' ? 'Hardest' : 'Хардест' }}</span><span role="columnheader">{{ lang === 'en' ? 'Global rank' : 'Мировой рейтинг' }}</span><span v-if="isAdmin" role="columnheader" :aria-label="lang === 'en' ? 'Actions' : 'Действия'"></span></div>
+            <div class="player-list" role="rowgroup">
+              <article v-for="player in visible" :key="player.id" role="row" :class="['player-row', {'top-three': player.rank <= 3}]">
+                <span class="rank" role="cell" :aria-label="(lang === 'en' ? 'Rank ' : 'Место ') + player.rank">{{ player.rank }}</span>
+                <img v-if="countryMeta(player.country, lang).flagSrc" class="flag" role="cell" :src="countryMeta(player.country, lang).flagSrc" :alt="countryMeta(player.country, lang).name" :title="countryMeta(player.country, lang).name"><span v-else class="flag" role="cell" :title="countryMeta(player.country, lang).name">{{ countryMeta(player.country, lang).flag }}</span>
+                <div class="player-cell" role="cell" :aria-label="(lang === 'en' ? 'Player: ' : 'Игрок: ') + player.name"><button class="player-name-button" @click.stop="emit('open-player', player.gdlId || player.id)">{{ player.name }}</button><small class="mobile-demon">{{ player.demon }}</small></div>
+                <strong class="points" role="cell" :aria-label="(lang === 'en' ? 'Points: ' : 'Очки: ') + Number(player.points).toFixed(2)">{{ Number(player.points).toFixed(2) }}</strong>
+                <span class="demon" role="cell" :aria-label="(lang === 'en' ? 'Hardest: ' : 'Хардест: ') + (player.demon || '—')">{{ player.demon || '—' }}<small v-if="player.demonPlacement"> #{{ player.demonPlacement }}</small></span>
+                <span class="global-rank" role="cell" :aria-label="(lang === 'en' ? 'Global rank: ' : 'Мировой рейтинг: ') + (player.globalRank || '—')">#{{ player.globalRank || '—' }}</span>
+                <div v-if="isAdmin" class="row-actions" role="cell" :aria-label="lang === 'en' ? 'Row actions' : 'Действия со строкой'"><button type="button" :aria-label="lang === 'en' ? `Edit ${player.name}` : `Изменить игрока ${player.name}`" :title="lang === 'en' ? 'Edit player' : 'Изменить игрока'" @click="$emit('edit', player)">✎</button><button type="button" :aria-label="lang === 'en' ? `Delete ${player.name}` : `Удалить игрока ${player.name}`" :title="lang === 'en' ? 'Delete player' : 'Удалить игрока'" @click="$emit('delete', player)">×</button></div>
               </article>
-              <p v-if="!visible.length" class="no-results">{{ lang === 'en' ? 'No players found' : 'Игроки не найдены' }}</p>
+              <div v-if="!visible.length" role="row"><p role="cell" class="no-results">{{ lang === 'en' ? 'No players found' : 'Игроки не найдены' }}</p></div>
+            </div>
             </div>
           </template>
         </section>

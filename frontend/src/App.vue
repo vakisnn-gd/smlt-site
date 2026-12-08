@@ -1,17 +1,17 @@
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from './api'
 import { setRoughFlags } from './data'
 import AppHeader from './components/AppHeader.vue'
 import LeaderboardView from './components/LeaderboardView.vue'
-import ToolsView from './components/ToolsView.vue'
-import EventsView from './components/EventsView.vue'
-import ChatsView from './components/ChatsView.vue'
-import AboutView from './components/AboutView.vue'
-import GachaView from './components/GachaView.vue'
-import LoginModal from './components/LoginModal.vue'
-import PlayerModal from './components/PlayerModal.vue'
+const ToolsView = defineAsyncComponent(() => import('./components/ToolsView.vue'))
+const EventsView = defineAsyncComponent(() => import('./components/EventsView.vue'))
+const ChatsView = defineAsyncComponent(() => import('./components/ChatsView.vue'))
+const AboutView = defineAsyncComponent(() => import('./components/AboutView.vue'))
+const GachaView = defineAsyncComponent(() => import('./components/GachaView.vue'))
+const LoginModal = defineAsyncComponent(() => import('./components/LoginModal.vue'))
+const PlayerModal = defineAsyncComponent(() => import('./components/PlayerModal.vue'))
 
 const players = ref([])
 const changes = ref([])
@@ -317,7 +317,7 @@ watch(players, updatePageMeta)
       <ToolsView v-else-if="view === 'tools'" :players="players" :lang="lang" :theme-mode="themeMode" :rough-mode="roughMode" :can-install="canInstall" @theme="toggleTheme" @style="toggleStyle" @install="installApp" @open-player="id => router.push({name: routeName('player'), params: {id}})" />
       <AboutView v-else :lang="lang" :is-admin="isAdmin" @leaderboard="navigate('leaderboard')" @events="navigate('events')" @login="showLogin = true" @logout="logout" />
     </main>
-    <transition name="toast"><div v-if="notice" class="toast" role="status" aria-live="polite" @click="notice = ''">{{ notice }}</div></transition>
+    <transition name="toast"><button v-if="notice" type="button" class="toast" role="status" aria-live="polite" @click="notice = ''">{{ notice }}</button></transition>
     <div v-if="showEasterEgg" class="easter-backdrop">
       <section class="easter-card" role="dialog" aria-modal="true" :aria-label="lang === 'en' ? 'SMLT easter egg' : 'Пасхалка SMLT'" @keydown.esc="showEasterEgg = false">
         <button class="modal-close" :aria-label="lang === 'en' ? 'Close' : 'Закрыть'" @click="showEasterEgg = false">×</button>

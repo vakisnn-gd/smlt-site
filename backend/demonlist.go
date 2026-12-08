@@ -41,8 +41,7 @@ func demonlistCountryCode(country string) string {
 var demonlistClient = &http.Client{Timeout: 10 * time.Second}
 var demonlistCacheMu sync.Mutex
 var demonlistCache = map[string]cachedDemonlistResponse{}
-var searchRateMu sync.Mutex
-var searchRate = map[string]time.Time{}
+var demonlistCacheBytes int
 
 type cachedDemonlistResponse struct {
 	body    []byte
@@ -50,6 +49,8 @@ type cachedDemonlistResponse struct {
 }
 
 const demonlistCacheTTL = time.Minute
+const demonlistCacheMaxBytes = 32 << 20
+const demonlistCacheMaxEntries = 512
 
 func cachedDemonlistGet(key string) ([]byte, bool) {
 	demonlistCacheMu.Lock()
@@ -70,9 +71,43 @@ func cachedDemonlistGetStale(key string) ([]byte, bool) {
 	return append([]byte(nil), item.body...), true
 }
 func cachedDemonlistPut(key string, body []byte) {
+	entryBytes := len(key) + len(body)
+	if entryBytes > demonlistCacheMaxBytes {
+		return
+	}
+
 	demonlistCacheMu.Lock()
 	defer demonlistCacheMu.Unlock()
+	if existing, ok := demonlistCache[key]; ok {
+		demonlistCacheBytes -= len(key) + len(existing.body)
+		delete(demonlistCache, key)
+	}
+	for len(demonlistCache) >= demonlistCacheMaxEntries || demonlistCacheBytes+entryBytes > demonlistCacheMaxBytes {
+		oldestKey := ""
+		var oldestExpiry time.Time
+		for candidate, item := range demonlistCache {
+			if oldestKey == "" || item.expires.Before(oldestExpiry) {
+				oldestKey, oldestExpiry = candidate, item.expires
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		oldest := demonlistCache[oldestKey]
+		demonlistCacheBytes -= len(oldestKey) + len(oldest.body)
+		delete(demonlistCache, oldestKey)
+	}
 	demonlistCache[key] = cachedDemonlistResponse{body: append([]byte(nil), body...), expires: time.Now().Add(demonlistCacheTTL)}
+	demonlistCacheBytes += entryBytes
+}
+
+func exactDemonlistUser(users []demonlistUser, name string) (demonlistUser, bool) {
+	for _, user := range users {
+		if strings.EqualFold(user.Username, name) {
+			return user, true
+		}
+	}
+	return demonlistUser{}, false
 }
 
 type demonlistDetail struct {
@@ -109,22 +144,10 @@ type demonlistDetail struct {
 }
 
 func handleSearchDemonlist(w http.ResponseWriter, r *http.Request) {
-	ip := r.Header.Get("X-Forwarded-For")
-	if i := strings.IndexByte(ip, ','); i >= 0 {
-		ip = ip[:i]
-	}
-	if ip == "" {
-		ip = r.RemoteAddr
-	}
-	searchRateMu.Lock()
-	last := searchRate[ip]
-	if time.Since(last) < time.Second {
-		searchRateMu.Unlock()
+	if !checkRateLimit("demonlist-fast|"+clientIP(r), 1, time.Second, time.Second) {
 		writeDemonlistError(w, http.StatusTooManyRequests, "Слишком много запросов")
 		return
 	}
-	searchRate[ip] = time.Now()
-	searchRateMu.Unlock()
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	if name == "" {
 		w.Header().Set("Content-Type", "application/json")
@@ -180,15 +203,7 @@ func handleSearchDemonlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var found demonlistUser
-	exactMatch := false
-	for _, user := range search.Data.Users {
-		if strings.EqualFold(user.Username, name) {
-			found = user
-			exactMatch = true
-			break
-		}
-	}
+	found, exactMatch := exactDemonlistUser(search.Data.Users, name)
 	if !exactMatch {
 		writeDemonlistError(w, http.StatusNotFound, "Точное совпадение игрока не найдено на demonlist.org")
 		return
@@ -340,12 +355,12 @@ func handlePlayerLevels(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Игрок не найден на demonlist.org"})
 			return
 		}
-		found := search.Data.Users[0]
-		for _, user := range search.Data.Users {
-			if strings.EqualFold(user.Username, name) {
-				found = user
-				break
-			}
+		found, exactMatch := exactDemonlistUser(search.Data.Users, name)
+		if !exactMatch {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Точное совпадение игрока не найдено на demonlist.org"})
+			return
 		}
 		id = strconv.FormatInt(found.ID, 10)
 	}

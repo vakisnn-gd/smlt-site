@@ -20,7 +20,17 @@ const levelsLoading = ref(false)
 const levelsError = ref('')
 const profileId = computed(() => Number(records.value?.id || props.player.gdlId) || 0)
 const requestTimeout = 8000
+let loadGeneration = 0
 const dialogRef = useDialog(() => emit('close'))
+
+function safeVideoHref(value) {
+  try {
+    const url = new URL(String(value || ''))
+    return url.protocol === 'https:' ? url.href : ''
+  } catch {
+    return ''
+  }
+}
 
 const sections = computed(() => {
   const l = records.value?.levels
@@ -42,34 +52,40 @@ const sections = computed(() => {
 })
 
 async function load() {
+  const generation = ++loadGeneration
   const playerName = props.player.name
   const gdlId = props.player.gdlId
   records.value = null
   levelsError.value = ''
   levelsLoading.value = true
   let settled = false
-  const guard = new Promise(resolve => setTimeout(() => {
-    if (!settled) {
-      settled = true
-      levelsLoading.value = false
-      levelsError.value = props.lang === 'en' ? 'Demonlist is taking too long. Try again.' : 'Demonlist долго не отвечает. Попробуйте ещё раз.'
-      console.warn('[player-details] timeout for', playerName)
-    }
-  }, requestTimeout))
+  let timeoutId
+  const guard = new Promise(resolve => {
+    timeoutId = setTimeout(() => {
+      if (generation === loadGeneration && !settled) {
+        settled = true
+        levelsLoading.value = false
+        levelsError.value = props.lang === 'en' ? 'Demonlist is taking too long. Try again.' : 'Demonlist долго не отвечает. Попробуйте ещё раз.'
+        console.warn('[player-details] timeout for', playerName)
+      }
+      resolve(null)
+    }, requestTimeout)
+  })
   try {
-    const data = await Promise.race([api.levels(gdlId, playerName), guard.then(() => null)])
-    if (settled) return
+    const data = await Promise.race([api.levels(gdlId, playerName), guard])
+    if (generation !== loadGeneration || settled || !data) return
     settled = true
     records.value = data
     console.info('[player-details]', playerName, 'levels:', Object.keys(data.levels || {}).join(', ') || 'none')
   } catch (err) {
-    if (!settled) {
+    if (generation === loadGeneration && !settled) {
       settled = true
       levelsError.value = err.message
       console.error('[player-details] error for', playerName, err)
     }
   } finally {
-    levelsLoading.value = false
+    clearTimeout(timeoutId)
+    if (generation === loadGeneration) levelsLoading.value = false
   }
 }
 watch(() => props.player, load, {immediate: true})
@@ -108,7 +124,7 @@ watch(() => props.player, load, {immediate: true})
             <ol class="pdetails-level-list">
               <li v-for="item in section.items" :key="item.id">
                 <span class="pdetails-lvl-pos">{{ item.placement }}</span>
-                <a v-if="item.video_url" :href="item.video_url" target="_blank" rel="noopener">{{ item.name }}</a>
+                <a v-if="safeVideoHref(item.video_url)" :href="safeVideoHref(item.video_url)" target="_blank" rel="noopener noreferrer">{{ item.name }}</a>
                 <span v-else class="pdetails-lvl-name">{{ item.name }}</span>
                 <small v-if="item.percent">{{ item.percent }}%</small>
               </li>

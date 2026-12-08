@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -37,9 +36,17 @@ func handleEventsCollection(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func parseEventID(path string) (int, bool) {
+	id, err := strconv.Atoi(strings.TrimPrefix(path, "/api/events/"))
+	if err != nil || id < 1 {
+		return 0, false
+	}
+	return id, true
+}
+
 func handleEventByMethod(w http.ResponseWriter, r *http.Request) {
-	var id int
-	if _, err := fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/api/events/"), "%d", &id); err != nil || id < 1 {
+	id, valid := parseEventID(r.URL.Path)
+	if !valid {
 		http.Error(w, `{"success":false,"message":"Неверный идентификатор"}`, http.StatusBadRequest)
 		return
 	}

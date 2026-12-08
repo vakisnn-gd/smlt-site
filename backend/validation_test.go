@@ -26,3 +26,22 @@ func TestNormalizeYouTubeID(t *testing.T) {
 		})
 	}
 }
+
+func TestParseEventIDRequiresExactIntegerPath(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want int
+		ok   bool
+	}{
+		{path: "/api/events/42", want: 42, ok: true},
+		{path: "/api/events/0", ok: false},
+		{path: "/api/events/42extra", ok: false},
+		{path: "/api/events/42/extra", ok: false},
+		{path: "/api/events/-1", ok: false},
+	} {
+		got, ok := parseEventID(tc.path)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("parseEventID(%q) = %d, %v; want %d, %v", tc.path, got, ok, tc.want, tc.ok)
+		}
+	}
+}

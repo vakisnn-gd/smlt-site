@@ -30,7 +30,7 @@ onBeforeUnmount(() => clearTimeout(brandClickTimer))
 <template>
   <header class="site-header">
     <div class="nav-wrap">
-      <button class="mobile-menu" :aria-expanded="menuOpen" :aria-label="lang === 'en' ? 'Open menu' : 'Открыть меню'" @click="menuOpen = !menuOpen"><span></span><span></span><span></span></button>
+      <button type="button" class="mobile-menu" :aria-expanded="menuOpen" :aria-label="menuOpen ? (lang === 'en' ? 'Close menu' : 'Закрыть меню') : (lang === 'en' ? 'Open menu' : 'Открыть меню')" @click="menuOpen = !menuOpen"><span></span><span></span><span></span></button>
       <button class="brand" @click="brandClick"><img class="brand-favicon" :src="roughMode ? '/avatars/smlt-rough.webp' : '/favicon2.ico'" alt=""><strong>SMLT</strong></button>
       <nav :class="['primary-nav', {open: menuOpen}]" :aria-label="lang === 'en' ? 'Main navigation' : 'Основная навигация'" @keydown.esc="menuOpen = false">
         <button :class="{active: view === 'leaderboard'}" :aria-current="view === 'leaderboard' ? 'page' : undefined" @click="go('leaderboard')">{{ lang === 'en' ? 'Leaderboard' : 'Рейтинг' }}</button>
@@ -43,8 +43,8 @@ onBeforeUnmount(() => clearTimeout(brandClickTimer))
       <div class="nav-actions">
         <button class="lang-button" @click="$emit('language')">{{ lang === 'en' ? 'RU' : 'EN' }}</button>
         <template v-if="isAdmin">
-          <button class="icon-button add-button" :title="lang === 'en' ? 'Add player' : 'Добавить игрока'" @click="$emit('add')">＋</button>
-          <button class="icon-button" :title="lang === 'en' ? 'Log out' : 'Выйти'" @click="$emit('logout')">↪</button>
+          <button type="button" class="icon-button add-button" :aria-label="lang === 'en' ? 'Add player' : 'Добавить игрока'" :title="lang === 'en' ? 'Add player' : 'Добавить игрока'" @click="$emit('add')">＋</button>
+          <button type="button" class="icon-button" :aria-label="lang === 'en' ? 'Log out' : 'Выйти'" :title="lang === 'en' ? 'Log out' : 'Выйти'" @click="$emit('logout')">↪</button>
         </template>
       </div>
     </div>

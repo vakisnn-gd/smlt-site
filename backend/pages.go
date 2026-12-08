@@ -165,7 +165,7 @@ func addJSONLD(page string, meta pageMeta, pagePath string, english bool) string
 			items = append(items, map[string]interface{}{"@type": "ListItem", "position": i + 1, "name": player.Name, "url": fmt.Sprintf("https://smlt.lol/player/%d", id)})
 		}
 		raw, _ = json.Marshal(map[string]interface{}{"@context": "https://schema.org", "@type": "ItemList", "name": "SMLT Leaderboard", "url": "https://smlt.lol/", "itemListElement": items})
-	} else {
+	} else if raw == nil {
 		name := meta.title
 		if english {
 			name = meta.title

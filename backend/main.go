@@ -16,7 +16,6 @@ func main() {
 	godotenv.Load()
 	loadConfig()
 	initDiscordNotifier()
-	initCaptchaWords()
 	initDB()
 	defer db.Close()
 
